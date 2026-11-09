@@ -53,6 +53,7 @@ class WorkspaceClientPort(Protocol):
     def get_run(self, run_id: str) -> dict[str, Any]: ...
     def verify_artifact(self, artifact_uri: str) -> dict[str, Any]: ...
     def materialize_artifact(self, artifact_uri: str, destination: Path) -> dict[str, Any]: ...
+    def publish_role_snapshot_provenance(self, provenance: Mapping[str, Any]) -> dict[str, Any]: ...
     def publish_record(
         self, record: Mapping[str, Any], *, artifacts: tuple[Mapping[str, Any], ...] = ()
     ) -> dict[str, Any]: ...
@@ -100,12 +101,29 @@ class RuntimeExecutor:
         self.sandbox_backend = sandbox_backend
         self.sandbox_policy_registry = sandbox_policy_registry or SandboxPolicyRegistry()
         self.package_materializer = VerifiedPackageMaterializer(client)
+        # A terminal Workspace transition and typed publication are separate public
+        # calls. Keep only this executor's just-completed v6 runs eligible for a
+        # same-process publication retry; pre-existing completed runs are never
+        # backfilled.
+        self._pending_v6_provenance: dict[str, tuple[dict[str, Any], StrategyPackage]] = {}
 
     def execute(self, request_id: str) -> dict[str, Any]:
         run = self.client.get_run(request_id)
         if run["run_id"] != request_id:
             raise ValueError("Workspace returned a different canonical request identity")
-        if run["status"] in {"completed", "rejected", "failed", "running"}:
+        if run["status"] == "completed":
+            pending = self._pending_v6_provenance.get(request_id)
+            if pending is not None:
+                request, package = pending
+                self._publish_role_snapshot_provenance(
+                    run=run,
+                    request=request,
+                    package=package,
+                )
+                self._pending_v6_provenance.pop(request_id, None)
+                return self.client.get_run(request_id)
+            return run
+        if run["status"] in {"rejected", "failed", "running"}:
             return run
 
         started = self.worker.start_attempt(request_id, worker_id=self.worker_id)
@@ -164,14 +182,32 @@ class RuntimeExecutor:
                         result,
                         artifacts=artifact_specs,
                     )
-                return self.worker.complete_attempt(
+                completed = self.worker.complete_attempt(
                     request_id,
                     result,
                     artifacts=artifact_specs,
                 )
+                if request.get("schema") == "quant-research.workspace-run-request.v6":
+                    # The Workspace publisher requires a terminal completed run.  The
+                    # v6 cost-receipt guard above runs before completion; this call then
+                    # publishes the typed marker from the immutable submitted request.
+                    self._pending_v6_provenance[request_id] = (dict(request), package)
+                    self._publish_role_snapshot_provenance(
+                        run=self.client.get_run(request_id),
+                        request=request,
+                        package=package,
+                    )
+                    self._pending_v6_provenance.pop(request_id, None)
+                return completed
         except SandboxAttemptFailure as exc:
             return self.worker.fail_attempt(request_id, workspace_run_error(exc.outcome))
         except Exception as exc:
+            current = self.client.get_run(request_id)
+            if current["status"] in {"completed", "rejected"}:
+                raise RuntimeError(
+                    "runtime terminal result was stored but its public marker "
+                    "could not be published"
+                ) from exc
             return self.worker.fail_attempt(
                 request_id,
                 {
@@ -456,6 +492,26 @@ class RuntimeExecutor:
                 )
             )
 
+        if (
+            result["outcome"] == "completed"
+            and request.get("schema") == "quant-research.workspace-run-request.v6"
+        ):
+            formal_results = self._verify_v6_cost_receipts(
+                formal_results,
+                plan=plan,
+                package_hash=package.package_hash,
+                request_hash=request_hash,
+                runtime_identity=identity["runtime"],
+            )
+            result["formal"] = {
+                item.formal_id: _formal_result_contract(item) for item in formal_results
+            }
+            cost_receipts = {
+                item.formal_id: item.cost_receipt
+                for item in formal_results
+                if item.cost_receipt is not None
+            }
+
         _write_native_evidence_indexes(output)
         manifest = {
             "schema": "quant-research.run-manifest.v2",
@@ -474,6 +530,69 @@ class RuntimeExecutor:
             _artifact_spec(path, output) for path in sorted(output.rglob("*")) if path.is_file()
         )
         return result, specs
+
+    def _publish_role_snapshot_provenance(
+        self,
+        *,
+        run: Mapping[str, Any],
+        request: Mapping[str, Any],
+        package: StrategyPackage,
+    ) -> dict[str, Any]:
+        """Publish the typed v6 role-to-snapshot marker exactly once per run.
+
+        Workspace owns validation and idempotency.  Runtime only constructs the
+        canonical payload from the immutable submitted request and never attempts
+        to backfill an already completed or older-schema run.
+        """
+        binding = request.get("role_snapshot_binding")
+        if not isinstance(binding, Mapping):
+            raise ValueError("version 6 request lacks role snapshot binding")
+        request_hash = run.get("request_hash")
+        run_id = run.get("run_id")
+        if not isinstance(request_hash, str) or not request_hash:
+            raise ValueError("version 6 run lacks immutable request hash")
+        if not isinstance(run_id, str) or not run_id:
+            raise ValueError("version 6 run lacks canonical run id")
+        package_hash = package.package_hash
+        provenance = {
+            "schema": "quant-research.role-snapshot-provenance.v1",
+            "run_id": run_id,
+            "request_id": "req_" + request_hash[:32],
+            "request_hash": request_hash,
+            "package_hash": package_hash,
+            "binding": dict(binding),
+        }
+        provenance["canonical_hash"] = sha256_value(provenance)
+        return self.client.publish_role_snapshot_provenance(provenance)
+
+    @staticmethod
+    def _verify_v6_cost_receipts(
+        formal_results: tuple[FormalAdapterResult, ...],
+        *,
+        plan: ExecutionPlan,
+        package_hash: str,
+        request_hash: str,
+        runtime_identity: Mapping[str, Any],
+    ) -> tuple[FormalAdapterResult, ...]:
+        """Require a verified effective-cost receipt for every v6 formal phase."""
+        expected_ids = tuple(item.formal_id for item in plan.formal)
+        actual_ids = tuple(item.formal_id for item in formal_results)
+        if actual_ids != expected_ids:
+            raise ValueError("version 6 completed result lacks a formal phase result")
+        verified: list[FormalAdapterResult] = []
+        for item in formal_results:
+            if not isinstance(item.cost_receipt, Mapping):
+                raise ValueError(f"version 6 formal phase {item.formal_id!r} lacks a cost receipt")
+            receipt = verify_cost_receipt(
+                item.cost_receipt,
+                request_hash=request_hash,
+                package_hash=package_hash,
+                formal_phase_id=item.formal_id,
+                runtime_image_identity=str(runtime_identity.get("image_identity", "")),
+                runtime_lock_identity=str(runtime_identity.get("lock_identity", "")),
+            )
+            verified.append(replace(item, cost_receipt=receipt))
+        return tuple(verified)
 
     def _run_sandbox_discovery(
         self,
