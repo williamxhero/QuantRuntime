@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import json
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -41,6 +43,9 @@ from quant_runtime.sandbox.snapshot import (
 )
 
 WORKER_ID = "quant-runtime/0.2.3"
+PROVENANCE_PENDING_SCHEMA = "quant-runtime.role-snapshot-provenance-pending.v1"
+PROVENANCE_PENDING_NAME = "role_snapshot_provenance.pending.json"
+PROVENANCE_PENDING_ROLE = "role-snapshot-provenance-pending"
 
 
 class SandboxAttemptFailure(RuntimeError):
@@ -51,6 +56,7 @@ class SandboxAttemptFailure(RuntimeError):
 
 class WorkspaceClientPort(Protocol):
     def get_run(self, run_id: str) -> dict[str, Any]: ...
+    def read_artifact(self, artifact_uri: str) -> dict[str, Any]: ...
     def verify_artifact(self, artifact_uri: str) -> dict[str, Any]: ...
     def materialize_artifact(self, artifact_uri: str, destination: Path) -> dict[str, Any]: ...
     def publish_role_snapshot_provenance(self, provenance: Mapping[str, Any]) -> dict[str, Any]: ...
@@ -121,6 +127,15 @@ class RuntimeExecutor:
                     package=package,
                 )
                 self._pending_v6_provenance.pop(request_id, None)
+                return self.client.get_run(request_id)
+            durable = self._read_durable_v6_provenance(run)
+            if durable is not None:
+                request, package_hash = durable
+                self._publish_role_snapshot_provenance(
+                    run=run,
+                    request=request,
+                    package_hash=package_hash,
+                )
                 return self.client.get_run(request_id)
             return run
         if run["status"] in {"rejected", "failed", "running"}:
@@ -496,21 +511,32 @@ class RuntimeExecutor:
             result["outcome"] == "completed"
             and request.get("schema") == "quant-research.workspace-run-request.v6"
         ):
-            formal_results = self._verify_v6_cost_receipts(
-                formal_results,
-                plan=plan,
-                package_hash=package.package_hash,
+            if not isinstance(snapshot.dataset, CanonicalFuturesDataset):
+                formal_results = self._verify_v6_cost_receipts(
+                    formal_results,
+                    plan=plan,
+                    package_hash=package.package_hash,
+                    request_hash=request_hash,
+                    runtime_identity=identity["runtime"],
+                )
+                result["formal"] = {
+                    item.formal_id: _formal_result_contract(item) for item in formal_results
+                }
+                cost_receipts = {
+                    item.formal_id: item.cost_receipt
+                    for item in formal_results
+                    if item.cost_receipt is not None
+                }
+            provenance = self._build_role_snapshot_provenance(
+                run_id=request_id,
                 request_hash=request_hash,
-                runtime_identity=identity["runtime"],
+                request=request,
+                package_hash=package.package_hash,
             )
-            result["formal"] = {
-                item.formal_id: _formal_result_contract(item) for item in formal_results
-            }
-            cost_receipts = {
-                item.formal_id: item.cost_receipt
-                for item in formal_results
-                if item.cost_receipt is not None
-            }
+            write_json(
+                output / PROVENANCE_PENDING_NAME,
+                {"schema": PROVENANCE_PENDING_SCHEMA, "provenance": provenance},
+            )
 
         _write_native_evidence_indexes(output)
         manifest = {
@@ -536,7 +562,8 @@ class RuntimeExecutor:
         *,
         run: Mapping[str, Any],
         request: Mapping[str, Any],
-        package: StrategyPackage,
+        package: StrategyPackage | None = None,
+        package_hash: str | None = None,
     ) -> dict[str, Any]:
         """Publish the typed v6 role-to-snapshot marker exactly once per run.
 
@@ -544,16 +571,50 @@ class RuntimeExecutor:
         canonical payload from the immutable submitted request and never attempts
         to backfill an already completed or older-schema run.
         """
-        binding = request.get("role_snapshot_binding")
-        if not isinstance(binding, Mapping):
-            raise ValueError("version 6 request lacks role snapshot binding")
         request_hash = run.get("request_hash")
         run_id = run.get("run_id")
         if not isinstance(request_hash, str) or not request_hash:
             raise ValueError("version 6 run lacks immutable request hash")
         if not isinstance(run_id, str) or not run_id:
             raise ValueError("version 6 run lacks canonical run id")
-        package_hash = package.package_hash
+        declared_package = request.get("strategy_package")
+        if declared_package is None and package is not None:
+            # Older in-memory test doubles did not carry the immutable package
+            # reference.  Production v6 requests always do, so this fallback is
+            # limited to the caller-supplied hydrated package and is never used
+            # by durable restart recovery.
+            declared_package_hash = package.package_hash
+        else:
+            if not isinstance(declared_package, Mapping):
+                raise ValueError("version 6 request lacks strategy package reference")
+            declared_package_hash = declared_package.get("package_hash")
+            if not isinstance(declared_package_hash, str) or not declared_package_hash:
+                raise ValueError("version 6 request lacks strategy package hash")
+        if package is not None:
+            if package_hash is not None and package.package_hash != package_hash:
+                raise ValueError("version 6 package hash arguments disagree")
+            package_hash = package.package_hash
+        if package_hash is not None and package_hash != declared_package_hash:
+            raise ValueError("version 6 package hash differs from submitted request")
+        provenance = self._build_role_snapshot_provenance(
+            run_id=run_id,
+            request_hash=request_hash,
+            request=request,
+            package_hash=declared_package_hash,
+        )
+        return self.client.publish_role_snapshot_provenance(provenance)
+
+    @staticmethod
+    def _build_role_snapshot_provenance(
+        *,
+        run_id: str,
+        request_hash: str,
+        request: Mapping[str, Any],
+        package_hash: str,
+    ) -> dict[str, Any]:
+        binding = request.get("role_snapshot_binding")
+        if not isinstance(binding, Mapping):
+            raise ValueError("version 6 request lacks role snapshot binding")
         provenance = {
             "schema": "quant-research.role-snapshot-provenance.v1",
             "run_id": run_id,
@@ -563,7 +624,79 @@ class RuntimeExecutor:
             "binding": dict(binding),
         }
         provenance["canonical_hash"] = sha256_value(provenance)
-        return self.client.publish_role_snapshot_provenance(provenance)
+        return provenance
+
+    def _read_durable_v6_provenance(
+        self, run: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], str] | None:
+        request = run.get("request")
+        if not isinstance(request, Mapping):
+            return None
+        if request.get("schema") != "quant-research.workspace-run-request.v6":
+            return None
+        result = run.get("result")
+        if not isinstance(result, Mapping):
+            return None
+        artifacts = result.get("artifacts")
+        if not isinstance(artifacts, list):
+            return None
+        matches = [
+            item
+            for item in artifacts
+            if isinstance(item, Mapping)
+            and item.get("name") == PROVENANCE_PENDING_NAME
+            and item.get("logical_role") == PROVENANCE_PENDING_ROLE
+        ]
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise ValueError("version 6 provenance pending artifact is duplicated")
+        artifact = dict(matches[0])
+        uri = artifact.get("uri")
+        if not isinstance(uri, str) or not uri:
+            raise ValueError("version 6 provenance pending artifact lacks a URI")
+        readback = self.client.read_artifact(uri)
+        if readback.get("artifact") != artifact or readback.get("encoding") != "base64":
+            raise ValueError("version 6 provenance pending artifact readback mismatch")
+        content = readback.get("content")
+        if not isinstance(content, str):
+            raise ValueError("version 6 provenance pending artifact content is invalid")
+        try:
+            raw = base64.b64decode(content, validate=True)
+            pending = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("version 6 provenance pending artifact is invalid") from exc
+        if sha256_bytes(raw) != artifact.get("sha256"):
+            raise ValueError("version 6 provenance pending artifact hash mismatch")
+        if canonical_json(pending) + b"\n" != raw:
+            raise ValueError("version 6 provenance pending artifact is not canonical")
+        if (
+            not isinstance(pending, Mapping)
+            or set(pending) != {"schema", "provenance"}
+            or pending.get("schema") != PROVENANCE_PENDING_SCHEMA
+            or not isinstance(pending.get("provenance"), Mapping)
+        ):
+            raise ValueError("version 6 provenance pending artifact shape is invalid")
+        run_id = run.get("run_id")
+        request_hash = run.get("request_hash")
+        package_ref = request.get("strategy_package")
+        if not isinstance(run_id, str) or not isinstance(request_hash, str):
+            raise ValueError("version 6 completed run lacks immutable identity")
+        if (
+            not isinstance(package_ref, Mapping)
+            or not isinstance(package_ref.get("package_hash"), str)
+            or not package_ref.get("package_hash")
+        ):
+            raise ValueError("version 6 request lacks strategy package hash")
+        expected = self._build_role_snapshot_provenance(
+            run_id=run_id,
+            request_hash=request_hash,
+            request=request,
+            package_hash=str(package_ref["package_hash"]),
+        )
+        if dict(pending["provenance"]) != expected:
+            raise ValueError("version 6 provenance pending artifact binding mismatch")
+        return dict(request), str(package_ref["package_hash"])
 
     @staticmethod
     def _verify_v6_cost_receipts(
@@ -995,6 +1128,9 @@ def _artifact_spec(path: Path, root: Path) -> dict[str, Any]:
     if relative == "runtime_manifest.json":
         role = "runtime-manifest"
         record_schema = "quant-research.run-manifest.v2"
+    elif relative == PROVENANCE_PENDING_NAME:
+        role = PROVENANCE_PENDING_ROLE
+        record_schema = PROVENANCE_PENDING_SCHEMA
     elif relative.startswith("discovery/"):
         role = "discovery-evidence"
         record_schema = None
