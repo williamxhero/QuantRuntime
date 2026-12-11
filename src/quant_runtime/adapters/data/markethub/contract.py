@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
+from .catalog import validate_stock_id
+
 # The daily-window contract serves raw OHLC plus an optional per-row cumulative
 # factor, which is exactly hfq (raw x factor). It has no frozen base-date factor, so
 # qfq cannot be served and must not silently degrade to raw prices.
@@ -76,6 +78,9 @@ class SnapshotRequest:
     def __post_init__(self) -> None:
         # Types not caught elsewhere still cannot produce a mislabelled price series.
         validate_adjustment(self.frequency, self.adjustment)
+        if self.frequency == "1d":
+            for instrument in self.instruments:
+                validate_stock_id(instrument)
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> SnapshotRequest:
@@ -208,3 +213,11 @@ def validate_snapshot_manifest(value: dict[str, Any]) -> None:
         raise ValueError("snapshot manifest requires a sha256 identity")
     if not isinstance(value.get("source"), dict) or not isinstance(value.get("query"), dict):
         raise ValueError("snapshot manifest requires source and query objects")
+    if value["query"].get("frequency", "1d") != "1m":
+        instruments = value["query"].get("instruments")
+        if not isinstance(instruments, list) or not instruments:
+            raise ValueError("daily snapshot manifest requires instruments")
+        for instrument in instruments:
+            if not isinstance(instrument, str):
+                raise ValueError("invalid daily snapshot instrument")
+            validate_stock_id(instrument)

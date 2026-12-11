@@ -7,6 +7,7 @@ from quant_runtime.adapters.data.markethub.model import CanonicalDataset
 
 def load_frame(dataset: CanonicalDataset) -> pd.DataFrame:
     """Convert the shared canonical dataset to Qlib's in-memory indexed frame."""
+    dataset.validate()
     records = [
         {
             "datetime": pd.Timestamp(item.trading_day),
