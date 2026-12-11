@@ -11,7 +11,7 @@ from typing import Any
 
 import pyarrow.parquet as pq
 
-from quant_runtime.adapters.data.markethub.catalog import CanonicalInstrument
+from quant_runtime.adapters.data.markethub.catalog import CanonicalInstrument, validate_stock_row
 from quant_runtime.adapters.data.markethub.client import MarketHubClient, MarketHubContractError
 from quant_runtime.adapters.data.markethub.futures_model import CanonicalFuturesDataset
 from quant_runtime.adapters.data.markethub.model import CanonicalBar, CanonicalDataset
@@ -383,6 +383,8 @@ class MarketHubDataAdapter:
                 request.end,
                 adjustment=request.adjustment,
             )
+            if tuple(item.instrument for item in dataset.instruments) != request.instruments:
+                raise MarketHubContractError("reference catalog differs from requested instruments")
         catalog = tuple(item.hash_record() for item in dataset.instruments)
         calendar = (
             tuple(item.isoformat() for item in dataset.trading_days)
@@ -543,6 +545,13 @@ def _load_materialized_dataset(
     catalog_rows = _read_verified_json_array(root, catalog)
     calendar_rows = _read_verified_json_array(root, calendar)
     instruments = tuple(_instrument_from_record(item) for item in catalog_rows)
+    if tuple(item.instrument for item in instruments) != tuple(query["instruments"]):
+        raise MarketHubContractError("materialized catalog differs from requested instruments")
+    try:
+        for item in instruments:
+            item.validate_identity()
+    except ValueError as exc:
+        raise MarketHubContractError(f"invalid materialized catalog: {exc}") from exc
     instrument_by_code = {item.raw_code: item for item in instruments}
     requested_codes = set(instrument_by_code)
     start = date.fromisoformat(str(query["start"]))
@@ -559,6 +568,10 @@ def _load_materialized_dataset(
                 code = str(row.get("code", ""))
                 if code not in requested_codes:
                     continue
+                try:
+                    validate_stock_row(row, code)
+                except ValueError as exc:
+                    raise MarketHubContractError(f"invalid materialized coverage: {exc}") from exc
                 if (
                     row.get("complete") is not True
                     or int(row.get("missing_rows", -1)) != 0

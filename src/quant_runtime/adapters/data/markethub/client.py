@@ -16,7 +16,14 @@ import httpx
 from quant_runtime.artifacts import canonical_json, sha256_value
 
 from .calendar import canonical_trading_days
-from .catalog import CanonicalInstrument
+from .catalog import (
+    BEIJING_EXCHANGES,
+    CanonicalInstrument,
+    is_beijing_code,
+    stock_prefix,
+    validate_stock_id,
+    validate_stock_row,
+)
 from .contract import PartialFuturesPublication
 from .futures_model import (
     CanonicalFuturesBar,
@@ -190,6 +197,11 @@ class MarketHubClient:
     ) -> CanonicalDataset:
         if adjustment not in {"none", "hfq"}:
             raise MarketHubContractError(f"unsupported daily adjustment {adjustment!r}")
+        try:
+            for instrument in instruments:
+                validate_stock_id(instrument)
+        except ValueError as exc:
+            raise MarketHubContractError(str(exc)) from exc
         include_adj_factor = adjustment == "hfq"
         frozen = self._health or self.open()
         catalog = self.fetch_catalog()
@@ -1178,7 +1190,10 @@ class MarketHubClient:
             )
             if not isinstance(page, list) or any(not isinstance(row, dict) for row in page):
                 raise MarketHubContractError("catalog response must be a list of objects")
-            rows.extend(page)
+            # Page offsets refer to the original catalog, including excluded exchanges.
+            rows.extend(
+                row for row in page if str(row.get("exchange", "")).upper() not in BEIJING_EXCHANGES
+            )
             if len(page) < page_size:
                 break
             offset += len(page)
@@ -1227,6 +1242,11 @@ class MarketHubClient:
         page_size: int,
         include_adj_factor: bool = False,
     ) -> tuple[dict[str, Any], ...]:
+        try:
+            for code in codes:
+                stock_prefix(code)
+        except ValueError as exc:
+            raise MarketHubContractError(str(exc)) from exc
         frozen = self._require_open()
         cursor: str | None = None
         seen_cursors: set[str] = set()
@@ -1285,8 +1305,14 @@ class MarketHubClient:
             raise MarketHubContractError(
                 f"daily-window delivered {len(rows)} rows but declared {total_rows}"
             )
-        self.metrics.daily_rows += len(rows)
-        return tuple(rows)
+        scoped = tuple(row for row in rows if not is_beijing_code(str(row["code"])))
+        try:
+            for row in scoped:
+                validate_stock_row(row, str(row["code"]))
+        except ValueError as exc:
+            raise MarketHubContractError(str(exc)) from exc
+        self.metrics.daily_rows += len(scoped)
+        return scoped
 
     def _read_health(self) -> HealthVector:
         response = self._request("GET", "/api/health")
@@ -1340,6 +1366,14 @@ class MarketHubClient:
         for item in coverage:
             if not isinstance(item, dict):
                 raise MarketHubContractError("daily-window coverage item is invalid")
+            code = str(item.get("code", ""))
+            if is_beijing_code(code):
+                continue
+            if code:
+                try:
+                    validate_stock_row(item, code)
+                except ValueError as exc:
+                    raise MarketHubContractError(str(exc)) from exc
             if item.get("complete") is not True or int(item.get("missing_rows", -1)) != 0:
                 raise MarketHubContractError(f"daily-window coverage is incomplete: {item!r}")
             if int(item.get("expected_rows", -1)) != int(item.get("actual_rows", -2)):

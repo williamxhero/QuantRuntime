@@ -9,7 +9,7 @@ from typing import Any
 
 from quant_runtime.artifacts import canonical_json, normalize_decimal
 
-from .catalog import CanonicalInstrument
+from .catalog import CanonicalInstrument, validate_stock_row
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +40,7 @@ class CanonicalBar:
             instrument = instrument_by_code[code]
         except KeyError as exc:
             raise ValueError(f"bar has unknown code {code!r}") from exc
+        validate_stock_row(row, code)
         suspended = bool(row.get("is_suspended", False))
         pre_close = _decimal(row.get("pre_close"))
         fallback = pre_close if suspended else None
@@ -131,6 +132,8 @@ class CanonicalDataset:
             raise ValueError("canonical dataset requires both version identities")
         if self.timezone != "Asia/Shanghai":
             raise ValueError(f"unexpected timezone {self.timezone!r}")
+        for item in self.instruments:
+            item.validate_identity()
         if not _strictly_increasing(item.instrument for item in self.instruments):
             raise ValueError("instruments are duplicated or out of canonical order")
         if not _strictly_increasing(iter(self.trading_days)):

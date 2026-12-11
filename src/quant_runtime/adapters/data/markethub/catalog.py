@@ -11,10 +11,40 @@ EXCHANGE_TO_PREFIX = {
     "SHSE": "SH",
     "SSE": "SH",
     "SZSE": "SZ",
-    "BSE": "BJ",
-    "BJSE": "BJ",
 }
-PREFIX_TO_EXCHANGE = {"SH": "SHSE", "SZ": "SZSE", "BJ": "BJSE"}
+PREFIX_TO_EXCHANGE = {"SH": "SHSE", "SZ": "SZSE"}
+BEIJING_EXCHANGES = frozenset({"BJ", "BSE", "BJSE"})
+
+
+def is_beijing_code(code: str) -> bool:
+    return (
+        len(code) == 6 and code.isascii() and code.isdigit() and code.startswith(("4", "8", "920"))
+    )
+
+
+def stock_prefix(code: str) -> str:
+    """Use the MarketHub stock-code convention, including pre-migration Beijing codes."""
+    if len(code) != 6 or not code.isascii() or not code.isdigit():
+        raise ValueError(f"invalid stock code {code!r}")
+    if is_beijing_code(code):
+        raise ValueError(f"Beijing stock {code!r} is outside the SH/SZ universe")
+    return "SH" if code.startswith(("5", "6", "9")) else "SZ"
+
+
+def validate_stock_id(instrument: str) -> None:
+    prefix, _, code = instrument.partition(".")
+    if prefix != stock_prefix(code):
+        raise ValueError(f"stock instrument disagrees with its market: {instrument!r}")
+
+
+def validate_stock_row(row: dict[str, Any], code: str) -> None:
+    """Some feeds omit market columns. When present they must agree with the stock."""
+    prefix = stock_prefix(code)
+    for field in ("market", "exchange"):
+        if field in row:
+            market = str(row[field]).upper()
+            if EXCHANGE_TO_PREFIX.get(market, market) != prefix:
+                raise ValueError(f"stock {code!r} disagrees with {field} {market!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,8 +68,9 @@ class CanonicalInstrument:
             prefix = EXCHANGE_TO_PREFIX[exchange]
         except KeyError as exc:
             raise ValueError(f"unsupported exchange {exchange!r}") from exc
-        if len(code) != 6 or not code.isdigit():
-            raise ValueError(f"invalid A-share code {code!r}")
+        # In the catalog, "market" is a board label, not the exchange.
+        if prefix != stock_prefix(code):
+            raise ValueError(f"stock {code!r} disagrees with exchange {exchange!r}")
         return cls(
             instrument=f"{prefix}.{code}",
             raw_code=code,
@@ -52,6 +83,14 @@ class CanonicalInstrument:
             delist_date=_optional_date(row.get("delist_date")),
             is_st=bool(row.get("is_st", False)),
         )
+
+    def validate_identity(self) -> None:
+        prefix = stock_prefix(self.raw_code)
+        if (
+            self.instrument != f"{prefix}.{self.raw_code}"
+            or self.exchange != PREFIX_TO_EXCHANGE[prefix]
+        ):
+            raise ValueError(f"inconsistent stock catalog identity: {self.instrument!r}")
 
     def hash_record(self) -> dict[str, Any]:
         return {
