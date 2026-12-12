@@ -534,7 +534,16 @@ def _read_frozen_frame(
         ) as chunks:
             for chunk in chunks:
                 for row in chunk[columns].drop_duplicates().itertuples(index=False, name=None):
-                    _validate_stock_scope(row[0], row[1:first_type], row[first_type:])
+                    types = {
+                        kind
+                        for column, value in zip(type_columns, row[first_type:], strict=True)
+                        if (kind := str(value).strip().casefold())
+                        and (
+                            scope_headers[column] != "asset_class"
+                            or kind not in {"equity", "cn_equity"}
+                        )
+                    }
+                    _validate_stock_scope(row[0], row[1:first_type], types)
     except CandidateDiscoveryError:
         raise
     except (ValueError, UnicodeError) as exc:
@@ -543,7 +552,7 @@ def _read_frozen_frame(
 
 
 def _validate_stock_scope(
-    symbol: str, declared_venues: tuple[str, ...], instrument_types: tuple[str, ...]
+    symbol: str, declared_venues: tuple[str, ...], instrument_types: set[str]
 ) -> None:
     normalized = symbol.strip().upper()
     if re.fullmatch(r"[0-9]{6}\.0+", normalized):
@@ -558,10 +567,11 @@ def _validate_stock_scope(
             code = match["code"]
             if is_beijing_code(code):
                 raise CandidateDiscoveryBeijingExcluded
-            types = {str(value).strip().casefold() for value in instrument_types}
             # SSE index codes such as 000001.SH overlap Shenzhen stock codes.
             shanghai_index = code.startswith("000") and symbol_venues == {"SH"}
-            if types & _STOCK_TYPES or (not (types & _NON_STOCK_TYPES) and not shanghai_index):
+            if instrument_types & _STOCK_TYPES or (
+                not (instrument_types & _NON_STOCK_TYPES) and not shanghai_index
+            ):
                 venues.add(stock_prefix(code))
     if "BJ" in venues:
         raise CandidateDiscoveryBeijingExcluded
