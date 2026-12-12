@@ -8,9 +8,13 @@ from typing import Any
 from quant_runtime.artifacts import normalize_decimal
 
 EXCHANGE_TO_PREFIX = {
+    "SH": "SH",
     "SHSE": "SH",
     "SSE": "SH",
+    "XSHG": "SH",
+    "SZ": "SZ",
     "SZSE": "SZ",
+    "XSHE": "SZ",
 }
 PREFIX_TO_EXCHANGE = {"SH": "SHSE", "SZ": "SZSE"}
 BEIJING_EXCHANGES = frozenset({"BJ", "BSE", "BJSE"})
@@ -63,7 +67,7 @@ class CanonicalInstrument:
     @classmethod
     def from_catalog(cls, row: dict[str, Any]) -> CanonicalInstrument:
         code = str(row.get("code", ""))
-        exchange = str(row.get("exchange", "")).upper()
+        exchange = str(row.get("exchange", "")).strip().upper()
         try:
             prefix = EXCHANGE_TO_PREFIX[exchange]
         except KeyError as exc:

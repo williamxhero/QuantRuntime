@@ -9,3 +9,4 @@ class HealthVector:
     daily_dataset_version: str
     futures_1m_dataset_version: str = ""
     futures_contract_dataset_version: str = ""
+    stock_catalog_data_version: str = ""
