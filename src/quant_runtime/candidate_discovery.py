@@ -37,33 +37,52 @@ _STOCK_SYMBOL = re.compile(
     r"(?:(?P<prefix>[A-Z\u4e00-\u9fff]+)[.:_-]?)?(?P<code>[0-9]{6})"
     r"(?:[.:_-]?(?P<suffix>[A-Z\u4e00-\u9fff]+))?"
 )
+_STOCK_AFFIX = re.compile(
+    r"^([A-Z\u4e00-\u9fff]+)(?=[0-9\s.:_-])|(?<=[0-9\s.:_-])([A-Z\u4e00-\u9fff]+)$"
+)
+_BEIJING_920_DISPLAY = re.compile(r"920[0-9]{3}(?:\.CN|\s+CH\s+EQUITY)")
+_SCIENTIFIC_SYMBOL = re.compile(r"\+?[0-9]{1,16}(?:\.[0-9]{1,17})?E[+-]?[0-9]{1,2}")
 _STOCK_VENUES = {
     **EXCHANGE_TO_PREFIX,
     **dict.fromkeys(
         BEIJING_EXCHANGES | {"BEIJING", "XBEI", "XBSE", "北交所", "北京证券交易所"}, "BJ"
     ),
-    "SH": "SH",
-    "XSHG": "SH",
-    "SZ": "SZ",
-    "XSHE": "SZ",
+    "上交所": "SH",
+    "上海证券交易所": "SH",
+    "深交所": "SZ",
+    "深圳证券交易所": "SZ",
 }
-_VENUE_COLUMNS = {
-    "market",
+_OTHER_EQUITY_VENUES = {"HKEX", "HKSE", "NASDAQ", "NYSE", "SEHK", "XHKG", "XNAS", "XNYS"}
+_EXCHANGE_COLUMNS = {
     "exchange",
     "venue",
-    "market_code",
     "exchange_code",
-    "market_id",
     "exchange_id",
+    "market_code",
+    "market_id",
     "venue_id",
+    "交易所",
+}
+_VENUE_COLUMNS = _EXCHANGE_COLUMNS | {
+    "market",
     "stock_market",
     "trade_market",
     "市场",
-    "交易所",
 }
 _VENUE_SEPARATOR = re.compile(r"[\s,;/|+，；、]+")
 _INSTRUMENT_TYPE_COLUMNS = {"asset_class", "asset_type", "instrument_type", "security_type"}
-_STOCK_TYPES = {"a_share", "a_stock", "cn_equity", "cn_stock", "equity", "stock"}
+_TYPE_SEPARATOR = re.compile(r"[\s-]+")
+_STOCK_TYPES = {
+    "a_share",
+    "a_stock",
+    "cn_equity",
+    "cn_stock",
+    "equity",
+    "stock",
+    "a股",
+    "沪深a股",
+    "股票",
+}
 _NON_STOCK_TYPES = {
     "bond",
     "cn_futures",
@@ -500,7 +519,7 @@ def _read_frozen_frame(
     artifact = _object(data, "artifact")
     if len(content) != artifact["bytes"] or sha256_bytes(content) != artifact["sha256"]:
         raise CandidateDiscoveryError("frozen market frame differs from the pinned artifact")
-    if "BJ" in _declared_stock_venues((data["calendar"],)):
+    if "BJ" in _stock_venue_codes(_venue_markers((data["calendar"],))):
         raise CandidateDiscoveryBeijingExcluded
     try:
         frame = pd.read_csv(io.BytesIO(content))
@@ -524,6 +543,11 @@ def _read_frozen_frame(
     type_columns = [name for name, key in scope_headers.items() if key in _INSTRUMENT_TYPE_COLUMNS]
     columns = [instrument, *venue_columns, *type_columns]
     first_type = 1 + len(venue_columns)
+    exchange_positions = [
+        position
+        for position, column in enumerate(venue_columns, start=1)
+        if scope_headers[column] in _EXCHANGE_COLUMNS
+    ]
     # Read the original symbols as strings; v1 computation and output still use the original frame.
     try:
         with pd.read_csv(
@@ -537,13 +561,11 @@ def _read_frozen_frame(
                     types = {
                         kind
                         for column, value in zip(type_columns, row[first_type:], strict=True)
-                        if (kind := str(value).strip().casefold())
-                        and (
-                            scope_headers[column] != "asset_class"
-                            or kind not in {"equity", "cn_equity"}
-                        )
+                        if (kind := _TYPE_SEPARATOR.sub("_", str(value).strip().casefold()))
+                        and (scope_headers[column] != "asset_class" or kind != "equity")
                     }
-                    _validate_stock_scope(row[0], row[1:first_type], types)
+                    exchanges = tuple(row[position] for position in exchange_positions)
+                    _validate_stock_scope(row[0], row[1:first_type], types, exchanges=exchanges)
     except CandidateDiscoveryError:
         raise
     except (ValueError, UnicodeError) as exc:
@@ -552,39 +574,70 @@ def _read_frozen_frame(
 
 
 def _validate_stock_scope(
-    symbol: str, declared_venues: tuple[str, ...], instrument_types: set[str]
+    symbol: str,
+    declared_venues: tuple[str, ...],
+    instrument_types: set[str],
+    *,
+    exchanges: tuple[str, ...],
 ) -> None:
     normalized = symbol.strip().upper()
+    stock_declared = bool(instrument_types & _STOCK_TYPES)
+    non_stock_declared = bool(instrument_types & _NON_STOCK_TYPES)
+    if (stock_declared or not non_stock_declared) and _is_beijing_920_display(normalized):
+        raise CandidateDiscoveryBeijingExcluded
     if re.fullmatch(r"[0-9]{6}\.0+", normalized):
         normalized = normalized.partition(".")[0]
-    venues = _declared_stock_venues(declared_venues)
     match = _STOCK_SYMBOL.fullmatch(normalized)
     if match is not None:
         markers = [marker for marker in (match["prefix"], match["suffix"]) if marker is not None]
-        symbol_venues = {_STOCK_VENUES[marker] for marker in markers if marker in _STOCK_VENUES}
-        venues.update(symbol_venues)
-        if not markers or venues:
-            code = match["code"]
-            if is_beijing_code(code):
-                raise CandidateDiscoveryBeijingExcluded
-            # SSE index codes such as 000001.SH overlap Shenzhen stock codes.
-            shanghai_index = code.startswith("000") and symbol_venues == {"SH"}
-            if instrument_types & _STOCK_TYPES or (
-                not (instrument_types & _NON_STOCK_TYPES) and not shanghai_index
-            ):
-                venues.add(stock_prefix(code))
+    else:
+        # Keep explicit venue evidence even when the code cannot be parsed.
+        markers = [prefix or suffix for prefix, suffix in _STOCK_AFFIX.findall(normalized)]
+    symbol_venues = {_STOCK_VENUES[marker] for marker in markers if marker in _STOCK_VENUES}
+    declared_markers = _venue_markers(declared_venues)
+    venues = _stock_venue_codes(declared_markers) | symbol_venues
     if "BJ" in venues:
         raise CandidateDiscoveryBeijingExcluded
+
+    if match is not None and (not markers or venues or stock_declared):
+        code = match["code"]
+        if is_beijing_code(code):
+            raise CandidateDiscoveryBeijingExcluded
+        # SSE index codes such as 000001.SH overlap Shenzhen stock codes.
+        shanghai_index = code.startswith("000") and symbol_venues == {"SH"}
+        if stock_declared or not (non_stock_declared or shanghai_index):
+            venues.add(stock_prefix(code))
     if len(venues) > 1:
         raise CandidateDiscoveryError("stock instrument disagrees with its market")
+    if (stock_declared or (venues and not non_stock_declared)) and (
+        match is None
+        or any(marker not in _STOCK_VENUES for marker in markers)
+        or _venue_markers(exchanges).difference(_STOCK_VENUES)
+        or declared_markers & _OTHER_EQUITY_VENUES
+    ):
+        raise CandidateDiscoveryError("stock instrument lacks an unambiguous SH/SZ identity")
 
 
-def _declared_stock_venues(values: tuple[str, ...]) -> set[str]:
+def _is_beijing_920_display(symbol: str) -> bool:
+    if _BEIJING_920_DISPLAY.fullmatch(symbol):
+        return True
+    if _SCIENTIFIC_SYMBOL.fullmatch(symbol) is None:
+        return False
+    # Compare exact integral codes without rounding or replacing the original symbol.
+    value = Decimal(symbol)
+    return 920_000 <= value < 921_000 and value == value.to_integral_value()
+
+
+def _stock_venue_codes(markers: set[str]) -> set[str]:
+    return {_STOCK_VENUES[marker] for marker in markers if marker in _STOCK_VENUES}
+
+
+def _venue_markers(values: tuple[str, ...]) -> set[str]:
     return {
-        _STOCK_VENUES[marker]
+        marker
         for value in values
         for marker in _VENUE_SEPARATOR.split(str(value).strip().upper())
-        if marker in _STOCK_VENUES
+        if marker
     }
 
 
