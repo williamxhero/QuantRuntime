@@ -27,6 +27,7 @@ This module never writes to MarketHub and never publishes Workspace state.
 from __future__ import annotations
 
 import inspect
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -37,6 +38,11 @@ from quant_runtime.adapters.data.markethub import (
     MarketHubContractError,
     MarketHubDataAdapter,
     SnapshotRequest,
+)
+from quant_runtime.adapters.data.markethub.catalog import (
+    BEIJING_EXCHANGES,
+    EXCHANGE_TO_PREFIX,
+    validate_stock_id,
 )
 from quant_runtime.adapters.data.markethub.client import MarketHubClient
 from quant_runtime.adapters.data.markethub.model import CanonicalDataset
@@ -68,6 +74,13 @@ REQUIRED_FIELDS: tuple[str, ...] = (
 )
 
 _STATUSES = frozenset({"supported", "supported_with_limitation", "not_evaluated"})
+_BEIJING_CALENDAR_MARKERS = BEIJING_EXCHANGES | {
+    "BEIJING",
+    "XBEI",
+    "XBSE",
+    "北交所",
+    "北京证券交易所",
+}
 
 
 class ExecutionPreflightError(ValueError):
@@ -253,7 +266,12 @@ def _runtime_identity() -> dict[str, Any]:
 
 def _reference_probe(client: MarketHubClient, value: Mapping[str, Any]) -> ReferenceProbe:
     health = client.open()
-    catalog = client.fetch_catalog()
+    exchange_prefixes = value["exchange_prefixes"]
+    catalog = tuple(
+        item
+        for item in client.fetch_catalog()
+        if EXCHANGE_TO_PREFIX[item.exchange] in exchange_prefixes
+    )
     start = value["range"]["start"]
     end = value["range"]["end"]
     listed = tuple(
@@ -469,7 +487,7 @@ def _limit_bands() -> dict[str, str]:
     source = inspect.getsource(
         china_market_rules._price_limit_rate  # noqa: SLF001 - the executing rule is the evidence
     )
-    bands = {"st": "0.05", "bjse": "0.30", "chinext_star": "0.20", "main_board": "0.10"}
+    bands = {"st": "0.05", "chinext_star": "0.20", "main_board": "0.10"}
     for item in bands.values():
         if f'Decimal("{item}")' not in source:
             raise ExecutionPreflightError(f"price-limit band {item} is no longer encoded")
@@ -513,8 +531,7 @@ def _limit_up_down(
         sources=(
             _runtime_source(
                 "quant_runtime.adapters.formal.nautilus.china_market_rules._price_limit_rate",
-                "bands read from the executing rule: ST 5%, BJSE 30%, 300/301/688/689 20%, "
-                "otherwise 10%",
+                "bands read from the executing rule: ST 5%, 300/301/688/689 20%, otherwise 10%",
             ),
             _runtime_source(
                 "quant_runtime.adapters.formal.nautilus.china_market_rules.AShareRuleBook",
@@ -529,7 +546,7 @@ def _limit_up_down(
         ),
         limitation=(
             "the band table carries no effective date, so historical band changes (STAR "
-            "2019-07-22, ChiNext 2020-08-24, BJSE 2021-11-15) are applied to the whole "
+            "2019-07-22, ChiNext 2020-08-24) are applied to the whole "
             "declared range and the band is not point-in-time correct before those dates; "
             "the live catalog additionally flags no instrument as ST, so the 5% ST band can "
             "only be reached through a daily row's own is_st field"
@@ -564,15 +581,13 @@ def _lot_size(reference: ReferenceProbe, observed: tuple[WindowProbe, ...]) -> F
             ),
             _live_source(
                 "/api/stocks/catalog",
-                f"{reference.catalog_rows} catalog rows read live; every instrument listed "
+                f"{reference.catalog_rows} live catalog rows in scope; every instrument listed "
                 "inside the declared range canonicalises to the lot and tick shown",
             ),
         ),
         limitation=(
-            "the board lot is a Runtime constant applied to every A-share, not a "
-            "MarketHub-published per-instrument field, so the STAR 200-share minimum with "
-            "1-share increments and the BJSE 100-share minimum with 1-share increments are "
-            "not modelled separately"
+            "the Runtime uses a fixed board lot and does not model the STAR "
+            "200-share minimum with 1-share increments"
         ),
     )
 
@@ -1145,6 +1160,7 @@ def _request(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ExecutionPreflightError("execution preflight market section is invalid")
     if market["asset_class"] != "equity" or market["frequency"] != "1d":
         raise ExecutionPreflightError("this execution preflight covers 1d A-share equities only")
+    exchange_prefixes = _exchange_prefixes(market["exchanges"])
     if set(probe) != {
         "base_url",
         "endpoint_contract",
@@ -1154,6 +1170,11 @@ def _request(value: Mapping[str, Any]) -> dict[str, Any]:
         "required_semantics",
     }:
         raise ExecutionPreflightError("execution preflight probe section is invalid")
+    calendar = str(probe["calendar"])
+    if _BEIJING_CALENDAR_MARKERS.intersection(re.split(r"[\W_]+", calendar.upper())):
+        raise ExecutionPreflightError(
+            f"calendar {calendar!r} is outside the Shanghai and Shenzhen scope"
+        )
     if not str(probe["base_url"]).startswith("http"):
         raise ExecutionPreflightError("execution preflight requires a real MarketHub base URL")
     if set(window_range) != {"start", "end", "windows"}:
@@ -1173,11 +1194,27 @@ def _request(value: Mapping[str, Any]) -> dict[str, Any]:
             raise ExecutionPreflightError("execution preflight window is invalid")
         window_start = date.fromisoformat(str(item["start"]))
         window_end = date.fromisoformat(str(item["end"]))
-        instruments = tuple(str(name) for name in item["instruments"])
+        names = item["instruments"]
         if window_start < start or window_end > end or window_start > window_end:
             raise ExecutionPreflightError(f"window {item['label']!r} escapes the declared range")
-        if not instruments or len(set(instruments)) != len(instruments):
+        if (
+            not isinstance(names, list | tuple)
+            or not names
+            or any(not isinstance(name, str) for name in names)
+            or len(set(names)) != len(names)
+        ):
             raise ExecutionPreflightError(f"window {item['label']!r} instruments are invalid")
+        instruments = tuple(names)
+        for instrument in instruments:
+            try:
+                validate_stock_id(instrument)
+            except ValueError as exc:
+                raise ExecutionPreflightError(f"window {item['label']!r} {exc}") from exc
+            if instrument.partition(".")[0] not in exchange_prefixes:
+                raise ExecutionPreflightError(
+                    f"window {item['label']!r} instrument {instrument!r} "
+                    "is outside the declared exchanges"
+                )
         windows.append(
             {
                 "label": str(item["label"]),
@@ -1191,9 +1228,28 @@ def _request(value: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "schema": REQUEST_SCHEMA,
         "market": dict(market),
+        "exchange_prefixes": exchange_prefixes,
         "probe": {**dict(probe), "as_of": _as_of(str(probe["as_of"]))},
         "range": {"start": start, "end": end, "windows": windows},
     }
+
+
+def _exchange_prefixes(exchanges: object) -> frozenset[str]:
+    if not isinstance(exchanges, list | tuple) or not exchanges:
+        raise ExecutionPreflightError("market exchanges must be a non-empty list")
+    prefixes: set[str] = set()
+    for exchange in exchanges:
+        prefix = (
+            EXCHANGE_TO_PREFIX.get(exchange.strip().upper()) if isinstance(exchange, str) else None
+        )
+        if prefix is None:
+            raise ExecutionPreflightError(
+                f"exchange {exchange!r} is outside the Shanghai and Shenzhen scope"
+            )
+        if prefix in prefixes:
+            raise ExecutionPreflightError(f"market exchanges repeat exchange {exchange!r}")
+        prefixes.add(prefix)
+    return frozenset(prefixes)
 
 
 def _as_of(value: str) -> str:

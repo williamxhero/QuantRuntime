@@ -6,6 +6,7 @@ import base64
 import io
 import math
 import platform
+import re
 import sys
 from collections.abc import Mapping
 from decimal import Decimal
@@ -18,17 +19,109 @@ from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_squared_error, r2_score
 from strategy_workspace import WorkspaceClient
 
+from quant_runtime.adapters.data.markethub.catalog import (
+    BEIJING_EXCHANGES,
+    EXCHANGE_TO_PREFIX,
+    is_beijing_code,
+    stock_prefix,
+)
 from quant_runtime.artifacts import canonical_json, sha256_bytes, sha256_value
 
 CANDIDATE_DISCOVERY_LOCK_SHA256 = "7708d1ecc05e2a4bc6d4835b31b8eb518e81117f9bda5124dbc807ed1c49f77d"
 REQUEST_SCHEMA = "quant-runtime.candidate-discovery-request.v1"
 RESULT_SCHEMA = "quant-runtime.candidate-discovery-result.v1"
+INPUT_CHECK_SCHEMA = "quant-runtime.candidate-discovery-input-check.v1"
 RECORD_TYPE = "quant-runtime.candidate-discovery.v1"
 MAX_EXPRESSION_DEPTH = 16
+_STOCK_SYMBOL = re.compile(
+    r"(?:(?P<prefix>[A-Z\u4e00-\u9fff]+)[.:_-]?)?(?P<code>[0-9]{6})"
+    r"(?:[.:_-]?(?P<suffix>[A-Z\u4e00-\u9fff]+))?"
+)
+_STOCK_AFFIX = re.compile(
+    r"^([A-Z\u4e00-\u9fff]+)(?=[0-9\s.:_-])|(?<=[0-9\s.:_-])([A-Z\u4e00-\u9fff]+)$"
+)
+_BEIJING_920_DISPLAY = re.compile(r"920[0-9]{3}(?:\.CN|\s+CH\s+EQUITY)")
+_SCIENTIFIC_SYMBOL = re.compile(r"\+?[0-9]{1,16}(?:\.[0-9]{1,17})?E[+-]?[0-9]{1,2}")
+_STOCK_VENUES = {
+    **EXCHANGE_TO_PREFIX,
+    **dict.fromkeys(
+        BEIJING_EXCHANGES | {"BEIJING", "XBEI", "XBSE", "北交所", "北京证券交易所"}, "BJ"
+    ),
+    "上交所": "SH",
+    "上海证券交易所": "SH",
+    "深交所": "SZ",
+    "深圳证券交易所": "SZ",
+}
+_OTHER_EQUITY_VENUES = {"HKEX", "HKSE", "NASDAQ", "NYSE", "SEHK", "XHKG", "XNAS", "XNYS"}
+_EXCHANGE_COLUMNS = {
+    "exchange",
+    "venue",
+    "exchange_code",
+    "exchange_id",
+    "market_code",
+    "market_id",
+    "venue_id",
+    "交易所",
+}
+_VENUE_COLUMNS = _EXCHANGE_COLUMNS | {
+    "market",
+    "stock_market",
+    "trade_market",
+    "市场",
+}
+_VENUE_SEPARATOR = re.compile(r"[\s,;/|+，；、]+")
+_INSTRUMENT_TYPE_COLUMNS = {"asset_class", "asset_type", "instrument_type", "security_type"}
+_TYPE_SEPARATOR = re.compile(r"[\s-]+")
+_STOCK_TYPES = {
+    "a_share",
+    "a_stock",
+    "cn_equity",
+    "cn_stock",
+    "equity",
+    "stock",
+    "a股",
+    "沪深a股",
+    "股票",
+}
+_NON_STOCK_TYPES = {
+    "bond",
+    "cn_futures",
+    "cn_index",
+    "convertible_bond",
+    "equity_index",
+    "etf",
+    "fund",
+    "future",
+    "futures",
+    "index",
+    "lof",
+    "option",
+    "stock_index",
+}
 
 
 class CandidateDiscoveryError(ValueError):
     """The strict discovery request or an owner fact violated its contract."""
+
+
+class CandidateDiscoveryBeijingExcluded(CandidateDiscoveryError):
+    def __init__(self) -> None:
+        super().__init__("Beijing securities are outside the SH/SZ universe")
+
+
+def check_candidate_discovery_input(value: Mapping[str, Any], content: bytes) -> dict[str, Any]:
+    """Check caller-supplied CSV bytes against the pinned request, without Workspace access."""
+    request = _request(value)
+    data = _object(request, "data")
+    task = _object(request, "task")
+    frame = _read_frozen_frame(content, data, _object(request, "limits"))
+    _check_calculation_inputs(frame, data, task)
+    return {
+        "schema": INPUT_CHECK_SCHEMA,
+        "status": "accepted",
+        "request_id": sha256_value(request),
+        "input_artifact_sha256": data["artifact"]["sha256"],
+    }
 
 
 class CandidateDiscoveryService:
@@ -41,10 +134,12 @@ class CandidateDiscoveryService:
         task = _object(request, "task")
         candidate = _object(task, "candidate_revision")
         self._require_candidate(candidate)
-        frame = self._read_frame(_object(request, "data"), _object(request, "limits"))
-        if task["kind"] == "model":
+        data = _object(request, "data")
+        frame = self._read_frame(data, _object(request, "limits"))
+        timestamps = _check_calculation_inputs(frame, data, task)
+        if timestamps is not None:
             self._verify_bound_artifact(_object(task, "source_artifact"))
-            return self._execute_model(request, request_id, task, candidate, frame)
+            return self._execute_model(request, request_id, task, candidate, frame, timestamps)
         values = _factor_values(frame, task)
         output = frame[
             [request["data"]["timestamp_column"], request["data"]["instrument_column"]]
@@ -180,6 +275,7 @@ class CandidateDiscoveryService:
         task: dict[str, Any],
         candidate: dict[str, Any],
         frame: pd.DataFrame,
+        timestamps: pd.Series,
     ) -> dict[str, Any]:
         features: dict[str, pd.Series] = {}
         factor_refs: list[dict[str, Any]] = []
@@ -191,9 +287,6 @@ class CandidateDiscoveryService:
         design = pd.DataFrame(features)
         label_field = str(task["label"]["field"])
         design["__label__"] = pd.to_numeric(frame[label_field], errors="coerce")
-        timestamps = pd.to_datetime(
-            frame[str(request["data"]["timestamp_column"])], utc=True, errors="raise"
-        )
         windows = task["windows"]
         masks = {
             name: (timestamps >= pd.Timestamp(window["start"], tz="UTC"))
@@ -402,7 +495,10 @@ class CandidateDiscoveryService:
     def _read_frame(self, data: Mapping[str, Any], limits: Mapping[str, Any]) -> pd.DataFrame:
         artifact = _object(data, "artifact")
         verification = self._workspace.verify_artifact(str(artifact["uri"]))
-        if verification.get("sha256") != artifact["sha256"]:
+        if (
+            verification.get("verified") is not True
+            or verification.get("sha256") != artifact["sha256"]
+        ):
             raise CandidateDiscoveryError("frozen data artifact verification failed")
         readback = self._workspace.read_artifact(str(artifact["uri"]))
         if (
@@ -412,19 +508,167 @@ class CandidateDiscoveryService:
             raise CandidateDiscoveryError("frozen data artifact readback mismatch")
         try:
             content = base64.b64decode(str(readback["content"]), validate=True)
-            frame = pd.read_csv(io.BytesIO(content))
         except Exception as exc:
             raise CandidateDiscoveryError("frozen market frame is invalid") from exc
-        if len(frame) > limits["max_rows"]:
-            raise CandidateDiscoveryError("frozen market frame exceeds the row limit")
-        required = {
-            str(data["timestamp_column"]),
-            str(data["instrument_column"]),
-            *([str(data["label_column"])] if isinstance(data["label_column"], str) else []),
-        }
-        if not required.issubset(frame.columns):
-            raise CandidateDiscoveryError("frozen market frame lacks required columns")
-        return frame
+        return _read_frozen_frame(content, data, limits)
+
+
+def _read_frozen_frame(
+    content: bytes, data: Mapping[str, Any], limits: Mapping[str, Any]
+) -> pd.DataFrame:
+    artifact = _object(data, "artifact")
+    if len(content) != artifact["bytes"] or sha256_bytes(content) != artifact["sha256"]:
+        raise CandidateDiscoveryError("frozen market frame differs from the pinned artifact")
+    if "BJ" in _stock_venue_codes(_venue_markers((data["calendar"],))):
+        raise CandidateDiscoveryBeijingExcluded
+    try:
+        frame = pd.read_csv(io.BytesIO(content))
+    except (ValueError, UnicodeError) as exc:
+        raise CandidateDiscoveryError("frozen market frame is invalid") from exc
+    if len(frame) > limits["max_rows"]:
+        raise CandidateDiscoveryError("frozen market frame exceeds the row limit")
+    instrument = str(data["instrument_column"])
+    required = {str(data["timestamp_column"]), instrument}
+    if isinstance(data["label_column"], str):
+        required.add(data["label_column"])
+    if not required.issubset(frame.columns):
+        raise CandidateDiscoveryError("frozen market frame lacks required columns")
+    # pandas appends .1 and subsequent suffixes to duplicate CSV column names.
+    scope_headers = {
+        name: re.sub(r"(?:\.[0-9]+)+$", "", name.strip().casefold())
+        for name in frame.columns
+        if name != instrument
+    }
+    venue_columns = [name for name, key in scope_headers.items() if key in _VENUE_COLUMNS]
+    type_columns = [name for name, key in scope_headers.items() if key in _INSTRUMENT_TYPE_COLUMNS]
+    columns = [instrument, *venue_columns, *type_columns]
+    first_type = 1 + len(venue_columns)
+    exchange_positions = [
+        position
+        for position, column in enumerate(venue_columns, start=1)
+        if scope_headers[column] in _EXCHANGE_COLUMNS
+    ]
+    # Read the original symbols as strings; v1 computation and output still use the original frame.
+    try:
+        with pd.read_csv(
+            io.BytesIO(content),
+            dtype=dict.fromkeys(columns, str),
+            keep_default_na=False,
+            chunksize=65_536,
+        ) as chunks:
+            for chunk in chunks:
+                for row in chunk[columns].drop_duplicates().itertuples(index=False, name=None):
+                    types = {
+                        kind
+                        for column, value in zip(type_columns, row[first_type:], strict=True)
+                        if (kind := _TYPE_SEPARATOR.sub("_", str(value).strip().casefold()))
+                        and (scope_headers[column] != "asset_class" or kind != "equity")
+                    }
+                    exchanges = tuple(row[position] for position in exchange_positions)
+                    _validate_stock_scope(row[0], row[1:first_type], types, exchanges=exchanges)
+    except CandidateDiscoveryError:
+        raise
+    except (ValueError, UnicodeError) as exc:
+        raise CandidateDiscoveryError("frozen market frame is invalid") from exc
+    return frame
+
+
+def _validate_stock_scope(
+    symbol: str,
+    declared_venues: tuple[str, ...],
+    instrument_types: set[str],
+    *,
+    exchanges: tuple[str, ...],
+) -> None:
+    normalized = symbol.strip().upper()
+    stock_declared = bool(instrument_types & _STOCK_TYPES)
+    non_stock_declared = bool(instrument_types & _NON_STOCK_TYPES)
+    if (stock_declared or not non_stock_declared) and _is_beijing_920_display(normalized):
+        raise CandidateDiscoveryBeijingExcluded
+    if re.fullmatch(r"[0-9]{6}\.0+", normalized):
+        normalized = normalized.partition(".")[0]
+    match = _STOCK_SYMBOL.fullmatch(normalized)
+    if match is not None:
+        markers = [marker for marker in (match["prefix"], match["suffix"]) if marker is not None]
+    else:
+        # Keep explicit venue evidence even when the code cannot be parsed.
+        markers = [prefix or suffix for prefix, suffix in _STOCK_AFFIX.findall(normalized)]
+    symbol_venues = {_STOCK_VENUES[marker] for marker in markers if marker in _STOCK_VENUES}
+    declared_markers = _venue_markers(declared_venues)
+    venues = _stock_venue_codes(declared_markers) | symbol_venues
+    if "BJ" in venues:
+        raise CandidateDiscoveryBeijingExcluded
+
+    if match is not None and (not markers or venues or stock_declared):
+        code = match["code"]
+        if is_beijing_code(code):
+            raise CandidateDiscoveryBeijingExcluded
+        # SSE index codes such as 000001.SH overlap Shenzhen stock codes.
+        shanghai_index = code.startswith("000") and symbol_venues == {"SH"}
+        if stock_declared or not (non_stock_declared or shanghai_index):
+            venues.add(stock_prefix(code))
+    if len(venues) > 1:
+        raise CandidateDiscoveryError("stock instrument disagrees with its market")
+    if (stock_declared or (venues and not non_stock_declared)) and (
+        match is None
+        or any(marker not in _STOCK_VENUES for marker in markers)
+        or _venue_markers(exchanges).difference(_STOCK_VENUES)
+        or declared_markers & _OTHER_EQUITY_VENUES
+    ):
+        raise CandidateDiscoveryError("stock instrument lacks an unambiguous SH/SZ identity")
+
+
+def _is_beijing_920_display(symbol: str) -> bool:
+    if _BEIJING_920_DISPLAY.fullmatch(symbol):
+        return True
+    if _SCIENTIFIC_SYMBOL.fullmatch(symbol) is None:
+        return False
+    # Compare exact integral codes without rounding or replacing the original symbol.
+    value = Decimal(symbol)
+    return 920_000 <= value < 921_000 and value == value.to_integral_value()
+
+
+def _stock_venue_codes(markers: set[str]) -> set[str]:
+    return {_STOCK_VENUES[marker] for marker in markers if marker in _STOCK_VENUES}
+
+
+def _venue_markers(values: tuple[str, ...]) -> set[str]:
+    return {
+        marker
+        for value in values
+        for marker in _VENUE_SEPARATOR.split(str(value).strip().upper())
+        if marker
+    }
+
+
+def _check_calculation_inputs(
+    frame: pd.DataFrame, data: Mapping[str, Any], task: Mapping[str, Any]
+) -> pd.Series | None:
+    if task["kind"] == "factor":
+        calculations = [task]
+        required = set()
+    else:
+        calculations = [feature["calculation"] for feature in task["features"]]
+        required = {task["label"]["field"]}
+    required.update(
+        item["column"] for calculation in calculations for item in calculation["inputs"]
+    )
+    missing = required.difference(frame.columns)
+    if missing:
+        raise CandidateDiscoveryError(
+            f"frozen market frame lacks calculation columns: {sorted(missing)}"
+        )
+    if task["kind"] == "model":
+        try:
+            timestamps = pd.to_datetime(
+                frame[str(data["timestamp_column"])], utc=True, errors="raise"
+            )
+        except ValueError as exc:
+            raise CandidateDiscoveryError("model discovery requires valid timestamps") from exc
+        if timestamps.isna().any():
+            raise CandidateDiscoveryError("model discovery requires valid timestamps")
+        return timestamps
+    return None
 
 
 def _request(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -469,31 +713,9 @@ def _request(value: Mapping[str, Any]) -> dict[str, Any]:
     }:
         raise CandidateDiscoveryError("data semantics are unsupported")
     artifact = _object(data, "artifact")
-    _keys(
-        artifact,
-        {
-            "schema",
-            "uri",
-            "sha256",
-            "bytes",
-            "media_type",
-            "record_schema",
-            "logical_role",
-            "name",
-        },
-        "data artifact",
-    )
-    if (
-        artifact["schema"] != "quant-research.artifact-ref.v1"
-        or artifact["media_type"] != "text/csv"
-        or artifact["record_schema"] != "market-frame.csv.v1"
-        or not isinstance(artifact["bytes"], int)
-        or artifact["bytes"] < 1
-    ):
+    _validate_artifact(artifact, "data artifact")
+    if artifact["media_type"] != "text/csv" or artifact["record_schema"] != "market-frame.csv.v1":
         raise CandidateDiscoveryError("frozen data artifact type is unsupported")
-    _sha(artifact["sha256"], "data artifact")
-    for name in ("uri", "logical_role", "name"):
-        _bounded(artifact[name], f"data artifact {name}")
     environment = _object(request, "environment")
     _keys(
         environment,

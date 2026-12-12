@@ -1174,7 +1174,8 @@ class MarketHubClient:
             cursor_time = previous + timedelta(minutes=1)
 
     def fetch_catalog(self, *, page_size: int = 5000) -> tuple[CanonicalInstrument, ...]:
-        version = self._require_open().data_version
+        health = self._require_open()
+        version = health.stock_catalog_data_version or health.data_version
         rows: list[dict[str, Any]] = []
         offset = 0
         while True:
@@ -1190,7 +1191,7 @@ class MarketHubClient:
             )
             if not isinstance(page, list) or any(not isinstance(row, dict) for row in page):
                 raise MarketHubContractError("catalog response must be a list of objects")
-            # Page offsets refer to the original catalog, including excluded exchanges.
+            # Use the server's row count for offsets, including rows from older mixed catalogs.
             rows.extend(
                 row for row in page if str(row.get("exchange", "")).upper() not in BEIJING_EXCHANGES
             )
@@ -1321,11 +1322,18 @@ class MarketHubClient:
         versions = response.get("dataset_versions")
         if not isinstance(versions, dict):
             raise MarketHubContractError("health response lacks dataset_versions")
+        data_version = str(response.get("data_version", ""))
+        catalog_version = response.get("stock_catalog_data_version", "")
+        if "stock_catalog_data_version" in response and (
+            not isinstance(catalog_version, str) or catalog_version != f"{data_version}:shsz-v1"
+        ):
+            raise MarketHubContractError("invalid stock_catalog_data_version in health response")
         health = HealthVector(
-            data_version=str(response.get("data_version", "")),
+            data_version=data_version,
             daily_dataset_version=str(versions.get("stock_daily_1d", "")),
             futures_1m_dataset_version=str(versions.get("future_bar_1m", "")),
             futures_contract_dataset_version=str(versions.get("future_contract_reference", "")),
+            stock_catalog_data_version=catalog_version,
         )
         if not health.data_version or not health.daily_dataset_version:
             raise MarketHubContractError("health response lacks required versions")
