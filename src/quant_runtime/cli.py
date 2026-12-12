@@ -11,7 +11,11 @@ from strategy_workspace import WorkspaceClient, WorkspaceWorker
 from quant_runtime import __version__
 from quant_runtime.artifacts import sha256_value
 from quant_runtime.benchmark import BenchmarkExecutionService
-from quant_runtime.candidate_discovery import CandidateDiscoveryService
+from quant_runtime.candidate_discovery import (
+    CandidateDiscoveryBeijingExcluded,
+    CandidateDiscoveryService,
+    check_candidate_discovery_input,
+)
 from quant_runtime.conformance import RuntimeConformance
 from quant_runtime.execution_capabilities import run_execution_preflight
 from quant_runtime.executor import RuntimeExecutor
@@ -46,6 +50,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     discovery.add_argument("--workspace", type=Path, default=DEFAULT_WORKSPACE)
     discovery.add_argument("--request", type=Path, required=True)
+    discovery.add_argument(
+        "--check-input", action="store_true", help="check pinned CSV bytes without computing"
+    )
+    discovery.add_argument("--input-artifact", type=Path, help="CSV file for --check-input")
 
     preflight = commands.add_parser(
         "preflight", help="validate and freeze a draft request without submitting a Workspace run"
@@ -97,9 +105,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             payload = runtime_capabilities()
             exit_code = 0
         elif arguments.command == "candidate-discovery":
-            payload = CandidateDiscoveryService(WorkspaceClient(arguments.workspace)).execute(
-                read_transport_json(arguments.request)
-            )
+            if arguments.check_input != (arguments.input_artifact is not None):
+                raise CliUsageError("--check-input and --input-artifact must be supplied together")
+            request = read_transport_json(arguments.request)
+            if arguments.check_input:
+                payload = check_candidate_discovery_input(
+                    request, arguments.input_artifact.read_bytes()
+                )
+            else:
+                payload = CandidateDiscoveryService(WorkspaceClient(arguments.workspace)).execute(
+                    request
+                )
             exit_code = 0
         elif arguments.command == "preflight":
             payload = _preflight(arguments.workspace, arguments.request)
@@ -146,7 +162,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = {
             "status": "failed",
             "error": {
-                "code": "quant_runtime_cli_failed",
+                "code": (
+                    "candidate_discovery_beijing_excluded"
+                    if isinstance(exc, CandidateDiscoveryBeijingExcluded)
+                    else "quant_runtime_cli_failed"
+                ),
                 "message": str(exc),
                 "exception_type": type(exc).__name__,
             },
@@ -165,8 +185,9 @@ def runtime_capabilities() -> dict[str, Any]:
         "capabilities": [
             "benchmark-exec.v1",
             "benchmark-exec.v2",
-            "candidate-discovery.v1",
+            "candidate-discovery-input-check.v1",
             "candidate-discovery-lock-sha256:7708d1ecc05e2a4bc6d4835b31b8eb518e81117f9bda5124dbc807ed1c49f77d",
+            "candidate-discovery.v1",
             "frozen-preflight.v1",
             "preflight-observation.v2",
             "preflight.v1",
