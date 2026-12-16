@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
-from .catalog import validate_stock_id
+from .catalog import excluded_stock_label, validate_stock_id
 
 # The daily-window contract serves raw OHLC plus an optional per-row cumulative
 # factor, which is exactly hfq (raw x factor). It has no frozen base-date factor, so
@@ -79,6 +79,8 @@ class SnapshotRequest:
         # Types not caught elsewhere still cannot produce a mislabelled price series.
         validate_adjustment(self.frequency, self.adjustment)
         if self.frequency == "1d":
+            if excluded_stock_label(self.calendar):
+                raise ValueError("invalid A-share calendar")
             for instrument in self.instruments:
                 validate_stock_id(instrument)
 
@@ -214,6 +216,10 @@ def validate_snapshot_manifest(value: dict[str, Any]) -> None:
     if not isinstance(value.get("source"), dict) or not isinstance(value.get("query"), dict):
         raise ValueError("snapshot manifest requires source and query objects")
     if value["query"].get("frequency", "1d") != "1m":
+        if excluded_stock_label(value.get("calendar")) or excluded_stock_label(
+            value["query"].get("calendar")
+        ):
+            raise ValueError("invalid A-share calendar")
         instruments = value["query"].get("instruments")
         if not isinstance(instruments, list) or not instruments:
             raise ValueError("daily snapshot manifest requires instruments")

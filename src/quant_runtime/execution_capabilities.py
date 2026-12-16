@@ -27,7 +27,6 @@ This module never writes to MarketHub and never publishes Workspace state.
 from __future__ import annotations
 
 import inspect
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -40,8 +39,8 @@ from quant_runtime.adapters.data.markethub import (
     SnapshotRequest,
 )
 from quant_runtime.adapters.data.markethub.catalog import (
-    BEIJING_EXCHANGES,
     EXCHANGE_TO_PREFIX,
+    excluded_stock_label,
     validate_stock_id,
 )
 from quant_runtime.adapters.data.markethub.client import MarketHubClient
@@ -74,13 +73,6 @@ REQUIRED_FIELDS: tuple[str, ...] = (
 )
 
 _STATUSES = frozenset({"supported", "supported_with_limitation", "not_evaluated"})
-_BEIJING_CALENDAR_MARKERS = BEIJING_EXCHANGES | {
-    "BEIJING",
-    "XBEI",
-    "XBSE",
-    "北交所",
-    "北京证券交易所",
-}
 
 
 class ExecutionPreflightError(ValueError):
@@ -279,7 +271,7 @@ def _reference_probe(client: MarketHubClient, value: Mapping[str, Any]) -> Refer
         for item in catalog
         if item.list_date is not None
         and item.list_date <= end
-        and (item.delist_date is None or item.delist_date >= start)
+        and (item.delist_date is None or item.delist_date > start)
     )
     days = client.fetch_calendar(start, end)
     if not days:
@@ -1171,7 +1163,7 @@ def _request(value: Mapping[str, Any]) -> dict[str, Any]:
     }:
         raise ExecutionPreflightError("execution preflight probe section is invalid")
     calendar = str(probe["calendar"])
-    if _BEIJING_CALENDAR_MARKERS.intersection(re.split(r"[\W_]+", calendar.upper())):
+    if excluded_stock_label(calendar):
         raise ExecutionPreflightError(
             f"calendar {calendar!r} is outside the Shanghai and Shenzhen scope"
         )

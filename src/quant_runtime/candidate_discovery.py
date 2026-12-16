@@ -8,9 +8,13 @@ import math
 import platform
 import re
 import sys
+import unicodedata
 from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import joblib
 import pandas as pd
@@ -22,6 +26,9 @@ from strategy_workspace import WorkspaceClient
 from quant_runtime.adapters.data.markethub.catalog import (
     BEIJING_EXCHANGES,
     EXCHANGE_TO_PREFIX,
+    HONG_KONG_EXCHANGES,
+    declared_stock_region,
+    excluded_stock_label,
     is_beijing_code,
     stock_prefix,
 )
@@ -33,13 +40,16 @@ RESULT_SCHEMA = "quant-runtime.candidate-discovery-result.v1"
 INPUT_CHECK_SCHEMA = "quant-runtime.candidate-discovery-input-check.v1"
 RECORD_TYPE = "quant-runtime.candidate-discovery.v1"
 MAX_EXPRESSION_DEPTH = 16
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
 _STOCK_SYMBOL = re.compile(
-    r"(?:(?P<prefix>[A-Z\u4e00-\u9fff]+)[.:_-]?)?(?P<code>[0-9]{6})"
-    r"(?:[.:_-]?(?P<suffix>[A-Z\u4e00-\u9fff]+))?"
+    r"(?:(?P<prefix>[A-Z\u4e00-\u9fff]+)[\s.:_/@-]*)?(?P<code>[0-9]{1,6})(?:\.0+)?"
+    r"(?:[\s.:_/@-]*(?P<suffix>[A-Z\u4e00-\u9fff]+))?"
 )
 _STOCK_AFFIX = re.compile(
-    r"^([A-Z\u4e00-\u9fff]+)(?=[0-9\s.:_-])|(?<=[0-9\s.:_-])([A-Z\u4e00-\u9fff]+)$"
+    r"^([A-Z\u4e00-\u9fff]+)(?=[0-9\s.:_/@-])|(?<=[0-9\s.:_/@-])([A-Z\u4e00-\u9fff]+)$"
 )
+_STOCK_CODE_TOKEN = re.compile(r"(?<![0-9])[0-9]{6}(?![0-9])")
+_CSI_INDEX_CODE = re.compile(r"(?:000|399|93[0-9])[0-9]{3}|H[0-9]{5}")
 _BEIJING_920_DISPLAY = re.compile(r"920[0-9]{3}(?:\.CN|\s+CH\s+EQUITY)")
 _SCIENTIFIC_SYMBOL = re.compile(r"\+?[0-9]{1,16}(?:\.[0-9]{1,17})?E[+-]?[0-9]{1,2}")
 _STOCK_VENUES = {
@@ -51,8 +61,50 @@ _STOCK_VENUES = {
     "上海证券交易所": "SH",
     "深交所": "SZ",
     "深圳证券交易所": "SZ",
+    "SS": "SH",
 }
-_OTHER_EQUITY_VENUES = {"HKEX", "HKSE", "NASDAQ", "NYSE", "SEHK", "XHKG", "XNAS", "XNYS"}
+_MAINLAND_SYMBOL_MARKERS = {"CH", "CN"}
+_OTHER_EQUITY_VENUES = HONG_KONG_EXCHANGES | {
+    "HKG",
+    "港股通",
+    "香港",
+    "香港交易所",
+    "香港聯交所",
+    "香港联交所",
+    "美股",
+    "US",
+    "NASDAQ",
+    "NYSE",
+    "XNAS",
+    "XNYS",
+    "JP",
+    "T",
+    "XTKS",
+    "B股",
+    "H股",
+    "沪市B股",
+    "深市B股",
+}
+_INSTRUMENT_COLUMNS = {
+    "code",
+    "instrument",
+    "instrument_code",
+    "instrument_id",
+    "security_code",
+    "security_id",
+    "stock_code",
+    "stock_id",
+    "symbol",
+    "ticker",
+    "ts_code",
+    "wind_code",
+    "证券代码",
+    "股票代码",
+}
+_LIST_DATE_COLUMNS = {"list_date", "listed_date", "listing_date", "上市日期"}
+_DELIST_DATE_COLUMNS = {"delist_date", "delisted_date", "delisting_date", "摘牌日期", "退市日期"}
+_DASHED_DATE = re.compile(r"([0-9]{4})[-/]([0-9]{1,2})[-/]([0-9]{1,2})(?=$|[Tt ])")
+_COMPACT_DECIMAL_DATE = re.compile(r"([0-9]{8})\.0+")
 _EXCHANGE_COLUMNS = {
     "exchange",
     "venue",
@@ -70,7 +122,26 @@ _VENUE_COLUMNS = _EXCHANGE_COLUMNS | {
     "市场",
 }
 _VENUE_SEPARATOR = re.compile(r"[\s,;/|+，；、]+")
-_INSTRUMENT_TYPE_COLUMNS = {"asset_class", "asset_type", "instrument_type", "security_type"}
+_SHARE_CLASS_COLUMNS = {"share_class", "股份类别"}
+_LISTING_BOARD_COLUMNS = {
+    "board",
+    "list_board",
+    "listing_board",
+    "market_board",
+    "上市板块",
+    "板块",
+}
+_INSTRUMENT_TYPE_COLUMNS = (
+    _SHARE_CLASS_COLUMNS
+    | _LISTING_BOARD_COLUMNS
+    | {
+        "asset_class",
+        "asset_type",
+        "instrument_type",
+        "security_type",
+        "证券类型",
+    }
+)
 _TYPE_SEPARATOR = re.compile(r"[\s-]+")
 _STOCK_TYPES = {
     "a_share",
@@ -83,21 +154,33 @@ _STOCK_TYPES = {
     "沪深a股",
     "股票",
 }
-_NON_STOCK_TYPES = {
-    "bond",
-    "cn_futures",
-    "cn_index",
-    "convertible_bond",
-    "equity_index",
-    "etf",
-    "fund",
-    "future",
-    "futures",
-    "index",
-    "lof",
-    "option",
-    "stock_index",
+_OUTSIDE_STOCK_TYPES = {
+    "b_share",
+    "b_shares",
+    "b_stock",
+    "b股",
+    "沪市b股",
+    "深市b股",
+    "hk_equity",
+    "hk_stock",
+    "h_share",
+    "h_shares",
+    "h_stock",
+    "h股",
+    "港股",
+    "cdr",
+    "depositary_receipt",
+    "存托凭证",
+    "preferred_stock",
+    "优先股",
+    "excluded_stock",
 }
+_INDEX_TYPES = {"cn_index", "equity_index", "index", "stock_index"}
+_FUND_TYPES = {"etf", "fund", "lof"}
+_DEBT_TYPES = {"bond", "convertible_bond"}
+_NON_STOCK_TYPES = (
+    _INDEX_TYPES | _FUND_TYPES | _DEBT_TYPES | {"cn_futures", "future", "futures", "option"}
+)
 
 
 class CandidateDiscoveryError(ValueError):
@@ -519,8 +602,15 @@ def _read_frozen_frame(
     artifact = _object(data, "artifact")
     if len(content) != artifact["bytes"] or sha256_bytes(content) != artifact["sha256"]:
         raise CandidateDiscoveryError("frozen market frame differs from the pinned artifact")
-    if "BJ" in _stock_venue_codes(_venue_markers((data["calendar"],))):
+    calendar = data["calendar"]
+    calendar_markers = _venue_markers((calendar,))
+    if "BJ" in _stock_venue_codes(calendar_markers):
         raise CandidateDiscoveryBeijingExcluded
+    outside_calendar = (
+        excluded_stock_label(calendar)
+        or bool(calendar_markers & _OTHER_EQUITY_VENUES)
+        or any(excluded_stock_label(marker) for marker in calendar_markers)
+    )
     try:
         frame = pd.read_csv(io.BytesIO(content))
     except (ValueError, UnicodeError) as exc:
@@ -528,26 +618,47 @@ def _read_frozen_frame(
     if len(frame) > limits["max_rows"]:
         raise CandidateDiscoveryError("frozen market frame exceeds the row limit")
     instrument = str(data["instrument_column"])
-    required = {str(data["timestamp_column"]), instrument}
+    timestamp = str(data["timestamp_column"])
+    required = {timestamp, instrument}
     if isinstance(data["label_column"], str):
         required.add(data["label_column"])
     if not required.issubset(frame.columns):
         raise CandidateDiscoveryError("frozen market frame lacks required columns")
     # pandas appends .1 and subsequent suffixes to duplicate CSV column names.
     scope_headers = {
-        name: re.sub(r"(?:\.[0-9]+)+$", "", name.strip().casefold())
+        name: _TYPE_SEPARATOR.sub(
+            "_",
+            re.sub(r"(?:\.[0-9]+)+$", "", unicodedata.normalize("NFKC", name).strip().casefold()),
+        )
         for name in frame.columns
-        if name != instrument
     }
+    primary_header = scope_headers.pop(instrument)
+    scope_headers.pop(timestamp, None)
+    alias_columns = [
+        name
+        for name, key in scope_headers.items()
+        if key in _INSTRUMENT_COLUMNS or key == primary_header
+    ]
+    for name in alias_columns:
+        del scope_headers[name]
     venue_columns = [name for name, key in scope_headers.items() if key in _VENUE_COLUMNS]
     type_columns = [name for name, key in scope_headers.items() if key in _INSTRUMENT_TYPE_COLUMNS]
-    columns = [instrument, *venue_columns, *type_columns]
-    first_type = 1 + len(venue_columns)
+    listed_columns = [name for name, key in scope_headers.items() if key in _LIST_DATE_COLUMNS]
+    delisted_columns = [name for name, key in scope_headers.items() if key in _DELIST_DATE_COLUMNS]
+    has_listing_bounds = bool(listed_columns or delisted_columns)
+    columns = [instrument, *alias_columns, *venue_columns, *type_columns]
+    if has_listing_bounds:
+        columns.extend([*listed_columns, *delisted_columns, timestamp])
+    first_venue = 1 + len(alias_columns)
+    first_type = first_venue + len(venue_columns)
+    first_listed = first_type + len(type_columns)
+    first_delisted = first_listed + len(listed_columns)
     exchange_positions = [
         position
-        for position, column in enumerate(venue_columns, start=1)
+        for position, column in enumerate(venue_columns, start=first_venue)
         if scope_headers[column] in _EXCHANGE_COLUMNS
     ]
+    listings: dict[tuple[str, str], _FrozenListingEvidence] = {}
     # Read the original symbols as strings; v1 computation and output still use the original frame.
     try:
         with pd.read_csv(
@@ -559,18 +670,157 @@ def _read_frozen_frame(
             for chunk in chunks:
                 for row in chunk[columns].drop_duplicates().itertuples(index=False, name=None):
                     types = {
-                        kind
-                        for column, value in zip(type_columns, row[first_type:], strict=True)
-                        if (kind := _TYPE_SEPARATOR.sub("_", str(value).strip().casefold()))
-                        and (scope_headers[column] != "asset_class" or kind != "equity")
+                        _frozen_instrument_type(value, scope_headers[column])
+                        for column, value in zip(
+                            type_columns, row[first_type:first_listed], strict=True
+                        )
                     }
                     exchanges = tuple(row[position] for position in exchange_positions)
-                    _validate_stock_scope(row[0], row[1:first_type], types, exchanges=exchanges)
+                    stock = _validate_instrument_columns(
+                        row[:first_venue],
+                        row[first_venue:first_type],
+                        types,
+                        exchanges=exchanges,
+                        outside_calendar=outside_calendar,
+                    )
+                    if stock is not None:
+                        for value in row[first_venue:first_listed]:
+                            if declared_stock_region(value) not in (None, "SHSZ", stock[0]):
+                                raise CandidateDiscoveryError(
+                                    "stock disagrees with declared region"
+                                )
+                    if stock is not None and has_listing_bounds:
+                        evidence = listings.get(stock)
+                        if evidence is None:
+                            evidence = listings[stock] = _FrozenListingEvidence()
+                        evidence.observe(
+                            row[-1], row[first_listed:first_delisted], row[first_delisted:-1]
+                        )
     except CandidateDiscoveryError:
         raise
     except (ValueError, UnicodeError) as exc:
         raise CandidateDiscoveryError("frozen market frame is invalid") from exc
+    for evidence in listings.values():
+        evidence.validate()
     return frame
+
+
+def _validate_instrument_columns(
+    symbols: tuple[str, ...],
+    declared_venues: tuple[str, ...],
+    instrument_types: set[str],
+    *,
+    exchanges: tuple[str, ...],
+    outside_calendar: bool,
+) -> tuple[str, str] | None:
+    primary = _validate_stock_scope(
+        symbols[0],
+        declared_venues,
+        instrument_types,
+        exchanges=exchanges,
+        outside_calendar=outside_calendar,
+    )
+    for symbol in symbols[1:]:
+        if not symbol.strip():
+            continue
+        # A bare code matching the main identifier can use its explicit namespace.
+        if (
+            primary is not None
+            and primary[2] == unicodedata.normalize("NFKC", symbol).strip().upper()
+        ):
+            continue
+        alias = _validate_stock_scope(
+            symbol,
+            declared_venues,
+            instrument_types,
+            exchanges=exchanges,
+            outside_calendar=outside_calendar,
+        )
+        if primary != alias:
+            raise CandidateDiscoveryError("stock instrument identifiers disagree")
+    return (primary[1], primary[2]) if primary is not None and primary[0] == "stock" else None
+
+
+@dataclass
+class _FrozenListingEvidence:
+    listed: date | None = None
+    delisted: date | None = None
+    first_day: date | None = None
+    last_day: date | None = None
+    invalid_timestamp: str | None = None
+
+    def observe(
+        self, timestamp: str, listed_values: tuple[str, ...], delisted_values: tuple[str, ...]
+    ) -> None:
+        self.listed = _frozen_listing_boundary(listed_values, field="list_date", known=self.listed)
+        self.delisted = _frozen_listing_boundary(
+            delisted_values, field="delist_date", known=self.delisted
+        )
+        try:
+            day = _frozen_market_day(timestamp, field="timestamp")
+        except CandidateDiscoveryError as exc:
+            # A later row can supply a bound. Unbounded securities keep the original behavior.
+            if self.invalid_timestamp is None:
+                self.invalid_timestamp = str(exc)
+            return
+        self.first_day = day if self.first_day is None else min(self.first_day, day)
+        self.last_day = day if self.last_day is None else max(self.last_day, day)
+
+    def validate(self) -> None:
+        if self.listed is None and self.delisted is None:
+            return
+        if self.invalid_timestamp is not None:
+            raise CandidateDiscoveryError(self.invalid_timestamp)
+        if self.listed is not None and self.first_day is not None and self.first_day < self.listed:
+            raise CandidateDiscoveryError(
+                f"stock observation {self.first_day} is before its listing date"
+            )
+        if (
+            self.delisted is not None
+            and self.last_day is not None
+            and self.last_day >= self.delisted
+        ):
+            raise CandidateDiscoveryError(
+                f"stock observation {self.last_day} is on or after its delisting date"
+            )
+
+
+def _frozen_listing_boundary(
+    values: tuple[str, ...], *, field: str, known: date | None
+) -> date | None:
+    dates = {_frozen_market_day(value, field=field) for value in values if value.strip()}
+    if known is not None:
+        dates.add(known)
+    if len(dates) > 1:
+        raise CandidateDiscoveryError(f"stock instrument has conflicting {field} values")
+    return next(iter(dates), None)
+
+
+def _frozen_market_day(value: str, *, field: str) -> date:
+    normalized = unicodedata.normalize("NFKC", value).strip()
+    if match := _COMPACT_DECIMAL_DATE.fullmatch(normalized):
+        normalized = match[1]
+    elif match := _DASHED_DATE.match(normalized):
+        normalized = (
+            f"{match[1]}-{int(match[2]):02d}-{int(match[3]):02d}{normalized[match.end() :]}"
+        )
+    try:
+        parsed = datetime.fromisoformat(normalized)
+        return (parsed if parsed.tzinfo is None else parsed.astimezone(_SHANGHAI)).date()
+    except (ValueError, OverflowError) as exc:
+        raise CandidateDiscoveryError(f"stock instrument has invalid {field} {value!r}") from exc
+
+
+def _frozen_instrument_type(value: str, header: str) -> str:
+    if excluded_stock_label(value):
+        return "excluded_stock"
+    if header in _LISTING_BOARD_COLUMNS:
+        return ""
+    kind = _TYPE_SEPARATOR.sub("_", unicodedata.normalize("NFKC", value).strip().casefold())
+    if header in _SHARE_CLASS_COLUMNS and kind in {"a", "b", "h"}:
+        return f"{kind}_share"
+    # A broad asset class can accompany a more specific non-stock instrument type.
+    return "equity_asset_class" if header == "asset_class" and kind == "equity" else kind
 
 
 def _validate_stock_scope(
@@ -579,43 +829,124 @@ def _validate_stock_scope(
     instrument_types: set[str],
     *,
     exchanges: tuple[str, ...],
-) -> None:
-    normalized = symbol.strip().upper()
-    stock_declared = bool(instrument_types & _STOCK_TYPES)
+    outside_calendar: bool,
+) -> tuple[str, str, str] | None:
+    normalized = unicodedata.normalize("NFKC", symbol).strip().upper()
     non_stock_declared = bool(instrument_types & _NON_STOCK_TYPES)
-    if (stock_declared or not non_stock_declared) and _is_beijing_920_display(normalized):
+    stock_declared = bool(instrument_types & _STOCK_TYPES) or (
+        "equity_asset_class" in instrument_types and not non_stock_declared
+    )
+    index_declared = bool(instrument_types & _INDEX_TYPES)
+    if _is_beijing_920_display(normalized):
         raise CandidateDiscoveryBeijingExcluded
-    if re.fullmatch(r"[0-9]{6}\.0+", normalized):
-        normalized = normalized.partition(".")[0]
+    equity_suffix = bool(re.search(r"\s+EQUITY$", normalized))
+    if equity_suffix:
+        normalized = normalized.rsplit(maxsplit=1)[0]
     match = _STOCK_SYMBOL.fullmatch(normalized)
+    code = match["code"] if match is not None else None
     if match is not None:
-        markers = [marker for marker in (match["prefix"], match["suffix"]) if marker is not None]
+        markers = {marker for marker in (match["prefix"], match["suffix"]) if marker is not None}
     else:
         # Keep explicit venue evidence even when the code cannot be parsed.
-        markers = [prefix or suffix for prefix, suffix in _STOCK_AFFIX.findall(normalized)]
-    symbol_venues = {_STOCK_VENUES[marker] for marker in markers if marker in _STOCK_VENUES}
+        markers = {prefix or suffix for prefix, suffix in _STOCK_AFFIX.findall(normalized)}
     declared_markers = _venue_markers(declared_venues)
-    venues = _stock_venue_codes(declared_markers) | symbol_venues
-    if "BJ" in venues:
+    venues = _stock_venue_codes(markers | declared_markers)
+    if "BJ" in venues or (code is not None and is_beijing_code(code)):
         raise CandidateDiscoveryBeijingExcluded
 
-    if match is not None and (not markers or venues or stock_declared):
-        code = match["code"]
-        if is_beijing_code(code):
-            raise CandidateDiscoveryBeijingExcluded
-        # SSE index codes such as 000001.SH overlap Shenzhen stock codes.
-        shanghai_index = code.startswith("000") and symbol_venues == {"SH"}
-        if stock_declared or not (non_stock_declared or shanghai_index):
-            venues.add(stock_prefix(code))
     if len(venues) > 1:
         raise CandidateDiscoveryError("stock instrument disagrees with its market")
-    if (stock_declared or (venues and not non_stock_declared)) and (
-        match is None
-        or any(marker not in _STOCK_VENUES for marker in markers)
-        or _venue_markers(exchanges).difference(_STOCK_VENUES)
-        or declared_markers & _OTHER_EQUITY_VENUES
+    if (
+        instrument_types & _OUTSIDE_STOCK_TYPES
+        or (stock_declared and non_stock_declared)
+        or (index_declared and instrument_types & (_NON_STOCK_TYPES - _INDEX_TYPES))
+    ):
+        raise CandidateDiscoveryError("stock instrument has an excluded or conflicting asset type")
+
+    outside_venue = (markers | declared_markers) & _OTHER_EQUITY_VENUES or any(
+        excluded_stock_label(value) for value in declared_venues
+    )
+    if outside_venue and (
+        not index_declared or code is not None or stock_declared or equity_suffix or venues
+    ):
+        raise CandidateDiscoveryError("stock instrument belongs to an excluded equity market")
+    if outside_calendar and not index_declared:
+        raise CandidateDiscoveryError("stock instrument belongs to an excluded equity market")
+
+    if match is not None and "CSI" in (markers | declared_markers):
+        index_code = match["code"]
+        index_markers = markers
+        if match["prefix"] == "H":
+            index_code = f"H{index_code}"
+            index_markers = markers - {"H"}
+        if (
+            not index_declared
+            or outside_calendar
+            or _CSI_INDEX_CODE.fullmatch(index_code) is None
+            or index_markers.difference(_MAINLAND_SYMBOL_MARKERS, {"CSI"})
+            or _venue_markers(exchanges).difference(_MAINLAND_SYMBOL_MARKERS, {"CSI"})
+            or venues
+        ):
+            raise CandidateDiscoveryError("reference index lacks an unambiguous CSI identity")
+        return "index", "CSI", index_code
+
+    numeric_symbol = (
+        _STOCK_CODE_TOKEN.search(normalized) is not None
+        or _SCIENTIFIC_SYMBOL.fullmatch(normalized) is not None
+        or (code is not None and not markers)
+    )
+    if not (stock_declared or equity_suffix or numeric_symbol or (venues and code is not None)):
+        if venues and not non_stock_declared:
+            raise CandidateDiscoveryError("stock instrument lacks an unambiguous SH/SZ identity")
+        return None
+
+    if outside_calendar:
+        raise CandidateDiscoveryError("stock instrument belongs to an excluded equity market")
+    if (
+        code is None
+        or len(code) != 6
+        or markers.difference(_STOCK_VENUES, _MAINLAND_SYMBOL_MARKERS)
+        or _venue_markers(exchanges).difference(_STOCK_VENUES, _MAINLAND_SYMBOL_MARKERS)
     ):
         raise CandidateDiscoveryError("stock instrument lacks an unambiguous SH/SZ identity")
+    if code == "000000" or code.startswith(("200", "201", "689", "900")):
+        raise CandidateDiscoveryError(
+            "stock instrument is outside the ordinary SH/SZ A-share universe"
+        )
+
+    # SSE index codes such as 000001.SH overlap Shenzhen stock codes.
+    if not stock_declared:
+        index_market = (
+            {"SH"} if code.startswith("000") else {"SZ"} if code.startswith("399") else set()
+        )
+        if index_market and (
+            (index_declared and (not venues or venues == index_market))
+            or (not non_stock_declared and venues == index_market)
+        ):
+            return "index", next(iter(index_market)), code
+        if instrument_types & _FUND_TYPES:
+            fund_market = (
+                {"SH"}
+                if code.startswith("5")
+                else {"SZ"}
+                if code.startswith(("15", "16", "18"))
+                else set()
+            )
+            if fund_market and (not venues or venues == fund_market):
+                return "fund", next(iter(fund_market)), code
+        if instrument_types & _DEBT_TYPES and code.startswith(("01", "10", "11", "12", "13")):
+            return "debt", "", code
+    if non_stock_declared:
+        raise CandidateDiscoveryError("stock instrument disagrees with its declared asset type")
+    try:
+        market = stock_prefix(code)
+    except ValueError as exc:
+        raise CandidateDiscoveryError(
+            "stock instrument is outside the ordinary SH/SZ A-share universe"
+        ) from exc
+    if venues and venues != {market}:
+        raise CandidateDiscoveryError("stock instrument disagrees with its market")
+    return "stock", market, code
 
 
 def _is_beijing_920_display(symbol: str) -> bool:
@@ -636,7 +967,7 @@ def _venue_markers(values: tuple[str, ...]) -> set[str]:
     return {
         marker
         for value in values
-        for marker in _VENUE_SEPARATOR.split(str(value).strip().upper())
+        for marker in _VENUE_SEPARATOR.split(unicodedata.normalize("NFKC", value).strip().upper())
         if marker
     }
 
