@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -217,13 +218,9 @@ class MarketHubClient:
             page_size=page_size,
             include_adj_factor=include_adj_factor,
         )
-        # A read of a sub-universe is answered with rows for the whole universe, so
-        # rows outside this request are ignored rather than treated as malformed. A
-        # requested instrument that really has no rows is still refused below.
         by_code = {item.raw_code: item for item in selected}
-        scoped = tuple(row for row in rows if str(row.get("code", "")) in by_code)
         if include_adj_factor:
-            self._require_complete_adj_factors(scoped)
+            self._require_complete_adj_factors(rows)
         try:
             bars = tuple(
                 sorted(
@@ -231,7 +228,7 @@ class MarketHubClient:
                         CanonicalBar.from_markethub(
                             row, by_code, require_adj_factor=include_adj_factor
                         )
-                        for row in scoped
+                        for row in rows
                     ),
                     key=lambda item: item.identity,
                 )
@@ -1245,6 +1242,11 @@ class MarketHubClient:
                 stock_prefix(code)
         except ValueError as exc:
             raise MarketHubContractError(str(exc)) from exc
+        requested = set(codes)
+        if not requested or len(requested) != len(codes):
+            raise MarketHubContractError("daily-window requires distinct stock codes")
+        coverage: dict[str, int] | None = None
+        dimensions: tuple[int | None, int | None] | None = None
         frozen = self._require_open()
         cursor: str | None = None
         seen_cursors: set[str] = set()
@@ -1274,10 +1276,27 @@ class MarketHubClient:
             meta = response.get("meta")
             if not isinstance(page, list) or not isinstance(meta, dict):
                 raise MarketHubContractError("daily-window response shape is invalid")
-            self._validate_daily_meta(
-                meta, page, frozen, final_answer=meta.get("next_cursor") is None
+            current = self._validate_daily_meta(
+                meta,
+                page,
+                frozen,
+                page_size=page_size,
+                final_answer=meta.get("next_cursor") is None,
             )
-            reported_total = int(meta["total_rows"])
+            declared = (meta.get("page_size"), meta.get("universe_size"))
+            if dimensions is None:
+                dimensions = declared
+            elif dimensions != declared:
+                raise MarketHubContractError("daily-window dimensions changed during pagination")
+            if current.keys() != requested:
+                raise MarketHubContractError("daily-window coverage does not match requested codes")
+            if coverage is None:
+                coverage = current
+            elif current != coverage:
+                raise MarketHubContractError("daily-window coverage changed during pagination")
+            reported_total = meta.get("total_rows")
+            if type(reported_total) is not int or reported_total < 0:
+                raise MarketHubContractError("daily-window total_rows is invalid")
             if total_rows is None:
                 total_rows = reported_total
             elif total_rows != reported_total:
@@ -1295,6 +1314,8 @@ class MarketHubClient:
             next_cursor = meta.get("next_cursor")
             if next_cursor is None:
                 break
+            if not page or len(rows) >= total_rows:
+                raise MarketHubContractError("daily-window cursor contradicts remaining rows")
             if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
                 raise MarketHubContractError("daily-window cursor is invalid or repeated")
             seen_cursors.add(next_cursor)
@@ -1309,6 +1330,11 @@ class MarketHubClient:
                 validate_stock_row(row, str(row["code"]))
         except ValueError as exc:
             raise MarketHubContractError(str(exc)) from exc
+        delivered = Counter(row["code"] for row in scoped)
+        if delivered.keys() - requested or any(
+            delivered[code] != count for code, count in coverage.items()
+        ):
+            raise MarketHubContractError("daily-window coverage and delivered counts differ")
         self.metrics.daily_rows += len(scoped)
         return scoped
 
@@ -1342,8 +1368,9 @@ class MarketHubClient:
         page: list[Any],
         frozen: HealthVector,
         *,
+        page_size: int,
         final_answer: bool,
-    ) -> None:
+    ) -> dict[str, int]:
         if str(meta.get("data_version", "")) != frozen.data_version:
             raise MarketHubContractError("daily-window data_version mismatch")
         if str(meta.get("dataset_version", "")) != frozen.daily_dataset_version:
@@ -1355,34 +1382,61 @@ class MarketHubClient:
         for flag in ("complete", "page_complete", "request_complete"):
             if meta.get(flag) is not True:
                 raise MarketHubContractError(f"daily-window {flag} is not true")
-        # `delivery_complete` reports the state of the whole delivery, not of one answer, so
-        # MarketHub returns false on every answer that still carries a cursor. Require it on the
-        # final answer only, and keep it a declared boolean on every answer.
         delivery_complete = meta.get("delivery_complete")
         if not isinstance(delivery_complete, bool):
             raise MarketHubContractError("daily-window delivery_complete is missing")
+        if not final_answer and delivery_complete:
+            raise MarketHubContractError("daily-window delivery_complete conflicts with cursor")
         if final_answer and delivery_complete is not True:
             raise MarketHubContractError("daily-window delivery_complete is not true")
-        if int(meta.get("returned_rows", -1)) != len(page):
+        if type(meta.get("returned_rows")) is not int or meta["returned_rows"] != len(page):
             raise MarketHubContractError("daily-window returned_rows mismatch")
         coverage = meta.get("coverage")
         if not isinstance(coverage, list):
             raise MarketHubContractError("daily-window full coverage is missing")
+        # Earlier snapshots omit dimensions. Check the raw page before scope filtering.
+        if "page_size" in meta and (
+            type(meta["page_size"]) is not int
+            or meta["page_size"] != page_size
+            or len(page) > page_size
+            or (not final_answer and len(page) != page_size)
+        ):
+            raise MarketHubContractError("daily-window page_size mismatch")
+        if "universe_size" in meta and (
+            type(meta["universe_size"]) is not int or meta["universe_size"] != len(coverage)
+        ):
+            raise MarketHubContractError("daily-window universe_size mismatch")
+        counts: dict[str, int] = {}
         for item in coverage:
             if not isinstance(item, dict):
                 raise MarketHubContractError("daily-window coverage item is invalid")
-            code = str(item.get("code", ""))
             if excluded_delivery(item):
                 continue
-            if code:
-                try:
-                    validate_stock_row(item, code)
-                except ValueError as exc:
-                    raise MarketHubContractError(str(exc)) from exc
-            if item.get("complete") is not True or int(item.get("missing_rows", -1)) != 0:
+            code = item.get("code")
+            if not isinstance(code, str) or not code or code in counts:
+                raise MarketHubContractError("daily-window coverage lacks a unique code")
+            try:
+                validate_stock_row(item, code)
+            except ValueError as exc:
+                raise MarketHubContractError(str(exc)) from exc
+            if (
+                item.get("complete") is not True
+                or type(item.get("missing_rows")) is not int
+                or item["missing_rows"] != 0
+                or item.get("missing_trade_dates", []) != []
+            ):
                 raise MarketHubContractError(f"daily-window coverage is incomplete: {item!r}")
-            if int(item.get("expected_rows", -1)) != int(item.get("actual_rows", -2)):
+            expected = item.get("expected_rows")
+            actual = item.get("actual_rows")
+            if (
+                type(expected) is not int
+                or type(actual) is not int
+                or expected < 0
+                or expected != actual
+            ):
                 raise MarketHubContractError(f"daily-window coverage counts differ: {item!r}")
+            counts[code] = actual
+        return counts
 
     def _request(
         self,
