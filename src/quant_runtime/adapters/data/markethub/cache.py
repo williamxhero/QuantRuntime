@@ -13,7 +13,7 @@ from uuid import uuid4
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from quant_runtime.adapters.data.markethub.catalog import CanonicalInstrument
+from quant_runtime.adapters.data.markethub.catalog import CanonicalInstrument, validate_stock_row
 from quant_runtime.adapters.data.markethub.client import MarketHubContractError
 from quant_runtime.adapters.data.markethub.model import CanonicalBar, CanonicalDataset
 from quant_runtime.artifacts import (
@@ -254,6 +254,7 @@ def _write_payloads(root: Path, payloads: dict[str, bytes]) -> None:
 
 
 def _instrument(value: dict[str, Any]) -> CanonicalInstrument:
+    validate_stock_row(value, str(value["raw_code"]))
     return CanonicalInstrument(
         instrument=str(value["instrument"]),
         raw_code=str(value["raw_code"]),
@@ -269,6 +270,7 @@ def _instrument(value: dict[str, Any]) -> CanonicalInstrument:
 
 
 def _bar(value: dict[str, Any]) -> CanonicalBar:
+    validate_stock_row(value, str(value["instrument"]).partition(".")[2])
     return CanonicalBar(
         trading_day=value["trading_day"],
         instrument=str(value["instrument"]),

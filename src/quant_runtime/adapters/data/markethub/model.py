@@ -140,10 +140,16 @@ class CanonicalDataset:
             raise ValueError("trading days are duplicated or out of order")
         if not _strictly_increasing(item.identity for item in self.bars):
             raise ValueError("bars are duplicated or out of canonical order")
-        instruments = {item.instrument for item in self.instruments}
+        instruments = {item.instrument: item for item in self.instruments}
         trading_days = set(self.trading_days)
-        if any(item.instrument not in instruments for item in self.bars):
-            raise ValueError("bar references an unknown instrument")
+        for bar in self.bars:
+            item = instruments.get(bar.instrument)
+            if item is None:
+                raise ValueError("bar references an unknown instrument")
+            if (item.list_date is not None and bar.trading_day < item.list_date) or (
+                item.delist_date is not None and bar.trading_day >= item.delist_date
+            ):
+                raise ValueError(f"bar outside listing interval: {bar.identity}")
         if any(item.trading_day not in trading_days for item in self.bars):
             raise ValueError("bar falls outside the canonical trading calendar")
         if self.adjustment == "none":

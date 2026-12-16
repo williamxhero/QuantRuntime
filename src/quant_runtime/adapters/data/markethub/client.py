@@ -17,9 +17,8 @@ from quant_runtime.artifacts import canonical_json, sha256_value
 
 from .calendar import canonical_trading_days
 from .catalog import (
-    BEIJING_EXCHANGES,
     CanonicalInstrument,
-    is_beijing_code,
+    excluded_delivery,
     stock_prefix,
     validate_stock_id,
     validate_stock_row,
@@ -244,7 +243,7 @@ class MarketHubClient:
             item.instrument
             for item in selected
             if (item.list_date is None or item.list_date <= end_date)
-            and (item.delist_date is None or item.delist_date >= start_date)
+            and (item.delist_date is None or item.delist_date > start_date)
         }
         if missing := expected - returned:
             raise MarketHubContractError(f"daily-window has no rows for {sorted(missing)}")
@@ -1192,9 +1191,7 @@ class MarketHubClient:
             if not isinstance(page, list) or any(not isinstance(row, dict) for row in page):
                 raise MarketHubContractError("catalog response must be a list of objects")
             # Use the server's row count for offsets, including rows from older mixed catalogs.
-            rows.extend(
-                row for row in page if str(row.get("exchange", "")).upper() not in BEIJING_EXCHANGES
-            )
+            rows.extend(row for row in page if not excluded_delivery(row, catalog=True))
             if len(page) < page_size:
                 break
             offset += len(page)
@@ -1306,7 +1303,7 @@ class MarketHubClient:
             raise MarketHubContractError(
                 f"daily-window delivered {len(rows)} rows but declared {total_rows}"
             )
-        scoped = tuple(row for row in rows if not is_beijing_code(str(row["code"])))
+        scoped = tuple(row for row in rows if not excluded_delivery(row))
         try:
             for row in scoped:
                 validate_stock_row(row, str(row["code"]))
@@ -1375,7 +1372,7 @@ class MarketHubClient:
             if not isinstance(item, dict):
                 raise MarketHubContractError("daily-window coverage item is invalid")
             code = str(item.get("code", ""))
-            if is_beijing_code(code):
+            if excluded_delivery(item):
                 continue
             if code:
                 try:
