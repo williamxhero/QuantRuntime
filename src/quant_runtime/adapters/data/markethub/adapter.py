@@ -652,6 +652,10 @@ def _verified_path(root: Path, record: dict[str, Any]) -> Path:
 def _instrument_from_record(value: Any) -> CanonicalInstrument:
     if not isinstance(value, dict):
         raise MarketHubContractError("materialized catalog item must be an object")
+    try:
+        validate_stock_row(value, str(value.get("raw_code", "")))
+    except ValueError as exc:
+        raise MarketHubContractError(f"invalid materialized catalog: {exc}") from exc
     return CanonicalInstrument(
         instrument=str(value["instrument"]),
         raw_code=str(value["raw_code"]),
