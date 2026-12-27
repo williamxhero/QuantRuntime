@@ -226,7 +226,10 @@ class MarketHubClient:
                 sorted(
                     (
                         CanonicalBar.from_markethub(
-                            row, by_code, require_adj_factor=include_adj_factor
+                            row,
+                            by_code,
+                            dataset_version=frozen.daily_dataset_version,
+                            require_adj_factor=include_adj_factor,
                         )
                         for row in rows
                     ),

@@ -9,8 +9,7 @@ from nautilus_trader.model.currencies import CNY
 from nautilus_trader.model.enums import OrderSide
 from nautilus_trader.model.objects import Money
 
-from quant_runtime.adapters.data.markethub.catalog import CanonicalInstrument
-from quant_runtime.adapters.data.markethub.model import CanonicalBar, CanonicalDataset
+from quant_runtime.adapters.data.markethub.model import CanonicalDataset
 from quant_runtime.package import SignalSeriesUnavailable
 
 CENT = Decimal("0.01")
@@ -119,37 +118,32 @@ class AShareRuleBook:
     ) -> RuleState:
         security = self._instruments[instrument]
         bar = self._bars.get((trading_day, instrument))
+        if bar is None:
+            return RuleState(
+                has_bar=False,
+                before_listing=security.list_date is not None and trading_day < security.list_date,
+                after_delisting=(
+                    security.delist_date is not None and trading_day >= security.delist_date
+                ),
+            )
+        if bar.is_suspended:
+            return RuleState(has_bar=True, suspended=True)
+        band = getattr(bar, "price_band", None)
+        if band is None:
+            raise PriceBandUnavailable(
+                f"daily price band is unavailable: {trading_day} {instrument}"
+            )
+        if band.status == "no_price_limit":
+            return RuleState(has_bar=True)
+        if band.status != "price_limits" or band.upper_limit is None or band.lower_limit is None:
+            raise PriceBandUnavailable(f"daily price band is invalid: {trading_day} {instrument}")
+        observed = bar.open if at_open else bar.close
         return RuleState(
-            has_bar=bar is not None,
-            before_listing=security.list_date is not None and trading_day < security.list_date,
-            after_delisting=(
-                security.delist_date is not None and trading_day > security.delist_date
-            ),
-            suspended=bool(bar and bar.is_suspended),
-            limit_up=bool(bar and _at_price_band(bar, security, upper=True, at_open=at_open)),
-            limit_down=bool(bar and _at_price_band(bar, security, upper=False, at_open=at_open)),
+            has_bar=True,
+            limit_up=observed >= band.upper_limit,
+            limit_down=observed <= band.lower_limit,
         )
 
 
-def _at_price_band(
-    bar: CanonicalBar,
-    instrument: CanonicalInstrument,
-    *,
-    upper: bool,
-    at_open: bool,
-) -> bool:
-    rate = _price_limit_rate(instrument, bar)
-    factor = Decimal(1) + rate if upper else Decimal(1) - rate
-    limit = (bar.pre_close * factor).quantize(instrument.tick_size, rounding=ROUND_HALF_UP)
-    observed = bar.open if at_open else bar.close
-    return observed >= limit if upper else observed <= limit
-
-
-def _price_limit_rate(instrument: CanonicalInstrument, bar: CanonicalBar) -> Decimal:
-    if instrument.is_st or bar.is_st:
-        return Decimal("0.05")
-    if instrument.exchange == "BJSE":
-        return Decimal("0.30")
-    if instrument.raw_code.startswith(("300", "301", "688", "689")):
-        return Decimal("0.20")
-    return Decimal("0.10")
+class PriceBandUnavailable(RuntimeError):
+    """The frozen daily row does not provide an execution-safe price band."""

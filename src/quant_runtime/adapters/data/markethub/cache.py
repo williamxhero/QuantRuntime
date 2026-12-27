@@ -15,7 +15,7 @@ import pyarrow.parquet as pq
 
 from quant_runtime.adapters.data.markethub.catalog import CanonicalInstrument, validate_stock_row
 from quant_runtime.adapters.data.markethub.client import MarketHubContractError
-from quant_runtime.adapters.data.markethub.model import CanonicalBar, CanonicalDataset
+from quant_runtime.adapters.data.markethub.model import CanonicalBar, CanonicalDataset, PriceBand
 from quant_runtime.artifacts import (
     canonical_json,
     read_json,
@@ -27,7 +27,7 @@ from quant_runtime.atomic import AtomicDirectory
 
 from .storage import AdapterStorage
 
-CACHE_TRANSFORM_VERSION = "markethub-canonical-daily-cache-v1"
+CACHE_TRANSFORM_VERSION = "markethub-canonical-daily-cache-v2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +228,33 @@ def _cache_payloads(dataset: CanonicalDataset) -> dict[str, bytes]:
             "pre_close": [str(item.pre_close) for item in dataset.bars],
             "is_suspended": [item.is_suspended for item in dataset.bars],
             "is_st": [item.is_st for item in dataset.bars],
+            "daily_is_st": [item.daily_is_st for item in dataset.bars],
+            "price_band_status": [
+                item.price_band.status if item.price_band else None for item in dataset.bars
+            ],
+            "price_band_upper_limit": [
+                str(item.price_band.upper_limit)
+                if item.price_band and item.price_band.upper_limit is not None
+                else None
+                for item in dataset.bars
+            ],
+            "price_band_lower_limit": [
+                str(item.price_band.lower_limit)
+                if item.price_band and item.price_band.lower_limit is not None
+                else None
+                for item in dataset.bars
+            ],
+            "price_band_source": [
+                item.price_band.source if item.price_band else None for item in dataset.bars
+            ],
+            "price_band_source_evidence_sha256": [
+                item.price_band.source_evidence_sha256 if item.price_band else None
+                for item in dataset.bars
+            ],
+            "price_band_dataset_version": [
+                item.price_band.dataset_version if item.price_band else None
+                for item in dataset.bars
+            ],
         }
     ).replace_schema_metadata({b"transform_version": CACHE_TRANSFORM_VERSION.encode()})
     sink = pa.BufferOutputStream()
@@ -283,4 +310,21 @@ def _bar(value: dict[str, Any]) -> CanonicalBar:
         pre_close=Decimal(str(value["pre_close"])),
         is_suspended=bool(value["is_suspended"]),
         is_st=bool(value["is_st"]),
+        daily_is_st=bool(value["daily_is_st"]) if value.get("daily_is_st") is not None else None,
+        price_band=(
+            PriceBand(
+                status=str(value["price_band_status"]),
+                upper_limit=Decimal(str(value["price_band_upper_limit"]))
+                if value.get("price_band_upper_limit") is not None
+                else None,
+                lower_limit=Decimal(str(value["price_band_lower_limit"]))
+                if value.get("price_band_lower_limit") is not None
+                else None,
+                source=str(value["price_band_source"]),
+                source_evidence_sha256=str(value["price_band_source_evidence_sha256"]),
+                dataset_version=str(value["price_band_dataset_version"]),
+            )
+            if value.get("price_band_status") is not None
+            else None
+        ),
     )
