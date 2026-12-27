@@ -45,7 +45,6 @@ from quant_runtime.adapters.data.markethub.catalog import (
 )
 from quant_runtime.adapters.data.markethub.client import MarketHubClient
 from quant_runtime.adapters.data.markethub.model import CanonicalDataset
-from quant_runtime.adapters.formal.nautilus import china_market_rules
 from quant_runtime.adapters.formal.nautilus.china_market_rules import (
     AShareRuleBook,
     FeeSpec,
@@ -475,73 +474,68 @@ def _market_order_eligibility() -> FieldObservation:
     )
 
 
-def _limit_bands() -> dict[str, str]:
-    source = inspect.getsource(
-        china_market_rules._price_limit_rate  # noqa: SLF001 - the executing rule is the evidence
-    )
-    bands = {"st": "0.05", "chinext_star": "0.20", "main_board": "0.10"}
-    for item in bands.values():
-        if f'Decimal("{item}")' not in source:
-            raise ExecutionPreflightError(f"price-limit band {item} is no longer encoded")
-    return bands
-
-
 def _limit_up_down(
     reference: ReferenceProbe,
     observed: tuple[WindowProbe, ...],
     blocked: tuple[dict[str, Any], ...],
 ) -> FieldObservation:
-    bands = _limit_bands()
-    parameters = inspect.signature(
-        china_market_rules._price_limit_rate  # noqa: SLF001 - the executing rule is the evidence
-    ).parameters
-    date_aware = any(name in parameters for name in ("trading_day", "as_of", "effective_date"))
     counts: dict[str, int] = {}
+    missing: dict[str, int] = {}
+    no_limit: dict[str, int] = {}
     for probe in observed:
         assert probe.dataset is not None
         book = AShareRuleBook(probe.dataset)
-        up = down = 0
+        up = down = unavailable = unlimited = 0
         for bar in probe.dataset.bars:
+            if bar.is_suspended:
+                continue
+            band = getattr(bar, "price_band", None)
+            if band is None:
+                unavailable += 1
+                continue
+            if band.status == "no_price_limit":
+                unlimited += 1
+                continue
             state = book.state_for(bar.trading_day, bar.instrument, at_open=False)
             up += int(state.limit_up)
             down += int(state.limit_down)
         counts[f"{probe.label}.limit_up"] = up
         counts[f"{probe.label}.limit_down"] = down
+        missing[probe.label] = unavailable
+        no_limit[probe.label] = unlimited
+    has_gaps = any(missing.values())
     return FieldObservation(
         field="limit_up_down",
-        status="supported_with_limitation",
+        status="supported_with_limitation" if has_gaps or blocked else "supported",
         value={
-            "bands": bands,
-            "reference_price": "MarketHub pre_close",
-            "rounding": "instrument tick size, half away from zero",
-            "band_is_point_in_time": date_aware,
-            "st_source": "catalog is_st, overridden by the daily row's own is_st",
-            "catalog_st_flagged_instruments": reference.st_flagged_instruments,
-            "live_bar_evidence": _bar_evidence(observed),
+            "source": "MarketHub stock_daily_1d rows frozen by dataset_version",
+            "rule": "use each trading day's published price band; no inferred percentage fallback",
+            "st_source": (
+                "daily row is_st only; catalog flag is not used to infer historical status"
+            ),
+            "no_price_limit": no_limit,
+            "missing_price_band": missing,
             "observed_limit_states": counts,
         },
         sources=(
             _runtime_source(
-                "quant_runtime.adapters.formal.nautilus.china_market_rules._price_limit_rate",
-                "bands read from the executing rule: ST 5%, 300/301/688/689 20%, otherwise 10%",
+                "quant_runtime.adapters.formal.nautilus.china_market_rules.AShareRuleBook",
+                (
+                    "opening and closing limit states compare the observed price "
+                    "with the same row's exact band"
+                ),
             ),
             _runtime_source(
-                "quant_runtime.adapters.formal.nautilus.china_market_rules.AShareRuleBook",
-                "limit state is derived per bar from pre_close, tick size and the ST flag",
-            ),
-            _live_source(
-                "/api/stocks/catalog",
-                f"{reference.instruments_listed_in_range} instruments listed inside the declared "
-                f"range were read live; {reference.st_flagged_instruments} carry an ST flag",
+                "quant_runtime.adapters.data.markethub.model.CanonicalBar",
+                "band and source evidence are part of the frozen canonical daily row when supplied",
             ),
             *blocked,
         ),
         limitation=(
-            "the band table carries no effective date, so historical band changes (STAR "
-            "2019-07-22, ChiNext 2020-08-24) are applied to the whole "
-            "declared range and the band is not point-in-time correct before those dates; "
-            "the live catalog additionally flags no instrument as ST, so the 5% ST band can "
-            "only be reached through a daily row's own is_st field"
+            "rows without a price band fail closed at execution; this preflight found "
+            "an incomplete published historical band set"
+            if has_gaps
+            else ("one or more live probes were blocked" if blocked else None)
         ),
     )
 
@@ -924,11 +918,7 @@ def _suspension(
     counts: dict[str, int] = {}
     for probe in observed:
         assert probe.dataset is not None
-        book = AShareRuleBook(probe.dataset)
-        counts[probe.label] = sum(
-            int(book.state_for(bar.trading_day, bar.instrument, at_open=True).suspended)
-            for bar in probe.dataset.bars
-        )
+        counts[probe.label] = sum(int(bar.is_suspended) for bar in probe.dataset.bars)
     return FieldObservation(
         field="suspension",
         status="supported",
@@ -948,7 +938,7 @@ def _suspension(
             ),
             _runtime_source(
                 "quant_runtime.adapters.formal.nautilus.china_market_rules.AShareRuleBook",
-                "RuleState.suspended is derived from the canonical bar for every rule check",
+                "suspension remains observable even when the execution price band is absent",
             ),
             _runtime_source(
                 "quant_runtime.registry.production_registry",
@@ -1003,12 +993,14 @@ def _gap(
     counts: dict[str, int] = {}
     for probe in observed:
         assert probe.dataset is not None
-        book = AShareRuleBook(probe.dataset)
+        present = {(bar.trading_day, bar.instrument) for bar in probe.dataset.bars}
         missing = 0
         for instrument in probe.dataset.instruments:
             for trading_day in probe.dataset.trading_days:
-                state = book.state_for(trading_day, instrument.instrument, at_open=True)
-                if not state.has_bar and not state.before_listing and not state.after_delisting:
+                listed = (instrument.list_date is None or trading_day >= instrument.list_date) and (
+                    instrument.delist_date is None or trading_day < instrument.delist_date
+                )
+                if listed and (trading_day, instrument.instrument) not in present:
                     missing += 1
         counts[probe.label] = missing
     return FieldObservation(

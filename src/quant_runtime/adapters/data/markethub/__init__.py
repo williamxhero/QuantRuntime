@@ -14,7 +14,7 @@ from .futures_model import (
     CanonicalFuturesInstrument,
     FuturesContractCatalogIdentity,
 )
-from .model import CanonicalBar, CanonicalDataset
+from .model import CanonicalBar, CanonicalDataset, PriceBand
 from .storage import AdapterStorage
 
 __all__ = [
@@ -27,6 +27,7 @@ __all__ = [
     "AdapterStorage",
     "CanonicalBar",
     "CanonicalDataset",
+    "PriceBand",
     "CanonicalFuturesBar",
     "CanonicalFuturesDataset",
     "CanonicalFuturesInstrument",

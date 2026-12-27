@@ -597,18 +597,23 @@ def _load_materialized_dataset(
             "materialized coverage does not contain every requested instrument-month"
         )
     try:
+        revision = str(source.get("data_revision", ""))
+        data_version, separator, dataset_version = revision.partition(":")
+        if not separator:
+            raise MarketHubContractError("materialized snapshot source revision is invalid")
         bars = tuple(
             sorted(
-                (CanonicalBar.from_markethub(row, instrument_by_code) for row in bar_rows),
+                (
+                    CanonicalBar.from_markethub(
+                        row, instrument_by_code, dataset_version=dataset_version
+                    )
+                    for row in bar_rows
+                ),
                 key=lambda item: item.identity,
             )
         )
     except (KeyError, ValueError) as exc:
         raise MarketHubContractError(f"invalid materialized daily bars: {exc}") from exc
-    revision = str(source.get("data_revision", ""))
-    data_version, separator, dataset_version = revision.partition(":")
-    if not separator:
-        raise MarketHubContractError("materialized snapshot source revision is invalid")
     dataset = CanonicalDataset(
         data_version=data_version,
         dataset_version=dataset_version,
