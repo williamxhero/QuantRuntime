@@ -481,17 +481,25 @@ def _limit_up_down(
 ) -> FieldObservation:
     counts: dict[str, int] = {}
     missing: dict[str, int] = {}
+    missing_keys: dict[str, list[dict[str, str]]] = {}
     no_limit: dict[str, int] = {}
     for probe in observed:
         assert probe.dataset is not None
         book = AShareRuleBook(probe.dataset)
         up = down = unavailable = unlimited = 0
+        keys: list[dict[str, str]] = []
         for bar in probe.dataset.bars:
             if bar.is_suspended:
                 continue
             band = getattr(bar, "price_band", None)
             if band is None:
                 unavailable += 1
+                keys.append(
+                    {
+                        "trade_date": bar.trading_day.isoformat(),
+                        "instrument": bar.instrument,
+                    }
+                )
                 continue
             if band.status == "no_price_limit":
                 unlimited += 1
@@ -502,6 +510,9 @@ def _limit_up_down(
         counts[f"{probe.label}.limit_up"] = up
         counts[f"{probe.label}.limit_down"] = down
         missing[probe.label] = unavailable
+        missing_keys[probe.label] = sorted(
+            keys, key=lambda item: (item["trade_date"], item["instrument"])
+        )
         no_limit[probe.label] = unlimited
     has_gaps = any(missing.values())
     return FieldObservation(
@@ -515,6 +526,7 @@ def _limit_up_down(
             ),
             "no_price_limit": no_limit,
             "missing_price_band": missing,
+            "missing_price_band_keys": missing_keys,
             "observed_limit_states": counts,
         },
         sources=(
@@ -757,6 +769,7 @@ def _corporate_actions(
     payload: dict[str, Any] = {
         "declared_adjustment": value["probe"]["adjustment"],
         "daily_request_carries_factor_opt_in": carries_opt_in,
+        "daily_request_carries_price_band_opt_in": '"include_price_band"' in request_body,
         "live_bar_evidence": _bar_evidence(observed),
     }
     sources: list[dict[str, Any]] = [
@@ -764,7 +777,8 @@ def _corporate_actions(
             "quant_runtime.adapters.data.markethub.client.MarketHubClient.fetch_daily",
             "the daily-window request body carries `include_adj_factor` for a back-adjusted "
             "read and omits it otherwise, so raw OHLC is unchanged and the factor arrives "
-            "as an extra per-row field",
+            "as an extra per-row field; it also carries `include_price_band` by default so "
+            "formal execution receives the published daily limit band",
         ),
         _runtime_source(
             "quant_runtime.adapters.data.markethub.contract.SnapshotRequest",

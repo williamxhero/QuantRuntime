@@ -173,9 +173,10 @@ class CanonicalBar:
         }
         if self.adj_factor is not None:
             result["adj_factor"] = normalize_decimal(self.adj_factor)
+        if self.daily_is_st is not None:
+            result["daily_is_st"] = self.daily_is_st
         if self.price_band is not None:
             result["price_band"] = self.price_band.hash_record()
-            result["daily_is_st"] = self.daily_is_st
         return result
 
 

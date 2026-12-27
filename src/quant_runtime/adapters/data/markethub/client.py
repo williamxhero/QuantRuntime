@@ -194,6 +194,7 @@ class MarketHubClient:
         *,
         page_size: int = 50_000,
         adjustment: str = "none",
+        include_price_band: bool = True,
     ) -> CanonicalDataset:
         if adjustment not in {"none", "hfq"}:
             raise MarketHubContractError(f"unsupported daily adjustment {adjustment!r}")
@@ -217,6 +218,7 @@ class MarketHubClient:
             end_date=end_date,
             page_size=page_size,
             include_adj_factor=include_adj_factor,
+            include_price_band=include_price_band,
         )
         by_code = {item.raw_code: item for item in selected}
         if include_adj_factor:
@@ -1239,6 +1241,7 @@ class MarketHubClient:
         end_date: date,
         page_size: int,
         include_adj_factor: bool = False,
+        include_price_band: bool = True,
     ) -> tuple[dict[str, Any], ...]:
         try:
             for code in codes:
@@ -1270,6 +1273,8 @@ class MarketHubClient:
             }
             if include_adj_factor:
                 body["include_adj_factor"] = True
+            if include_price_band:
+                body["include_price_band"] = True
             if cursor is not None:
                 body["cursor"] = cursor
             response = self._request("POST", "/api/stocks/quotes/daily-window/query", body=body)
