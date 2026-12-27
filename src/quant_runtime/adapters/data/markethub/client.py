@@ -194,6 +194,7 @@ class MarketHubClient:
         *,
         page_size: int = 50_000,
         adjustment: str = "none",
+        include_price_band: bool = True,
     ) -> CanonicalDataset:
         if adjustment not in {"none", "hfq"}:
             raise MarketHubContractError(f"unsupported daily adjustment {adjustment!r}")
@@ -217,6 +218,7 @@ class MarketHubClient:
             end_date=end_date,
             page_size=page_size,
             include_adj_factor=include_adj_factor,
+            include_price_band=include_price_band,
         )
         by_code = {item.raw_code: item for item in selected}
         if include_adj_factor:
@@ -1239,6 +1241,7 @@ class MarketHubClient:
         end_date: date,
         page_size: int,
         include_adj_factor: bool = False,
+        include_price_band: bool = True,
     ) -> tuple[dict[str, Any], ...]:
         try:
             for code in codes:
@@ -1256,6 +1259,7 @@ class MarketHubClient:
         rows: list[dict[str, Any]] = []
         previous_key: tuple[str, str] | None = None
         total_rows: int | None = None
+        price_band_supported = include_price_band
         while True:
             body: dict[str, Any] = {
                 "codes": list(codes),
@@ -1270,9 +1274,23 @@ class MarketHubClient:
             }
             if include_adj_factor:
                 body["include_adj_factor"] = True
+            if price_band_supported:
+                body["include_price_band"] = True
             if cursor is not None:
                 body["cursor"] = cursor
-            response = self._request("POST", "/api/stocks/quotes/daily-window/query", body=body)
+            try:
+                response = self._request("POST", "/api/stocks/quotes/daily-window/query", body=body)
+            except MarketHubContractError as exc:
+                # Older deployed MarketHub versions reject the additive projection
+                # instead of ignoring it. Retry only that precise schema refusal.
+                if price_band_supported and _is_unsupported_price_band_error(exc):
+                    price_band_supported = False
+                    body.pop("include_price_band", None)
+                    response = self._request(
+                        "POST", "/api/stocks/quotes/daily-window/query", body=body
+                    )
+                else:
+                    raise
             if not isinstance(response, dict):
                 raise MarketHubContractError("daily-window response must be an object")
             page = response.get("items")
@@ -1526,6 +1544,11 @@ def _adj_factor_refusal(exc: httpx.HTTPStatusError) -> tuple[str, ...] | None:
     if not isinstance(codes, list):
         return ()
     return tuple(str(code) for code in codes)
+
+
+def _is_unsupported_price_band_error(exc: MarketHubContractError) -> bool:
+    text = str(exc).casefold()
+    return "include_price_band" in text and "extra inputs are not permitted" in text
 
 
 def _as_contract_error(method: str, path: str, exc: Exception) -> MarketHubContractError:

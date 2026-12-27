@@ -29,6 +29,7 @@ from .contract import SnapshotRequest, validate_snapshot_manifest
 from .storage import AdapterStorage
 
 ADAPTER_VERSION = "1.0.2"
+DAILY_BAND_ADAPTER_VERSION = "1.0.3"
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +94,10 @@ ArtifactMaterializer = Callable[[str, Path], Path]
 class MarketHubDataAdapter:
     name = "markethub"
     adapter_version = ADAPTER_VERSION
+
+    @classmethod
+    def version_for(cls, frequency: str) -> str:
+        return DAILY_BAND_ADAPTER_VERSION if frequency == "1d" else cls.adapter_version
 
     def __init__(
         self,
@@ -261,7 +266,13 @@ class MarketHubDataAdapter:
                         "partial reference snapshot lineage drifted before read"
                     )
                 return ResolvedSnapshot(manifest, manifest_path, dataset)
-            verification = self.read(request, expected_revision=expected_revision)
+            # Reopen old references with their original projection and content hash.
+            verification = self.read(
+                request,
+                expected_revision=expected_revision,
+                include_price_band=manifest["source"]["adapter_version"]
+                not in {"1.0.0", "1.0.1", "1.0.2"},
+            )
             if declared is not None and not _verification_matches(
                 declared, verification.manifest_value
             ):
@@ -354,6 +365,7 @@ class MarketHubDataAdapter:
         request: SnapshotRequest,
         *,
         expected_revision: str | None = None,
+        include_price_band: bool = True,
     ) -> SnapshotVerification:
         client = self._client_factory(request)
         if request.frequency == "1m":
@@ -382,6 +394,7 @@ class MarketHubDataAdapter:
                 request.start,
                 request.end,
                 adjustment=request.adjustment,
+                include_price_band=include_price_band,
             )
             if tuple(item.instrument for item in dataset.instruments) != request.instruments:
                 raise MarketHubContractError("reference catalog differs from requested instruments")
@@ -470,7 +483,7 @@ class MarketHubDataAdapter:
         # sixth key that would fail Workspace schema validation.
         return {
             "adapter": self.name,
-            "adapter_version": self.adapter_version,
+            "adapter_version": self.version_for(request.frequency),
             "endpoint_contract": request.endpoint_contract,
             "base_url": request.base_url,
             "data_revision": revision,
