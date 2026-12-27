@@ -1259,6 +1259,7 @@ class MarketHubClient:
         rows: list[dict[str, Any]] = []
         previous_key: tuple[str, str] | None = None
         total_rows: int | None = None
+        price_band_supported = include_price_band
         while True:
             body: dict[str, Any] = {
                 "codes": list(codes),
@@ -1273,7 +1274,7 @@ class MarketHubClient:
             }
             if include_adj_factor:
                 body["include_adj_factor"] = True
-            if include_price_band:
+            if price_band_supported:
                 body["include_price_band"] = True
             if cursor is not None:
                 body["cursor"] = cursor
@@ -1282,7 +1283,8 @@ class MarketHubClient:
             except MarketHubContractError as exc:
                 # Older deployed MarketHub versions reject the additive projection
                 # instead of ignoring it. Retry only that precise schema refusal.
-                if include_price_band and _is_unsupported_price_band_error(exc):
+                if price_band_supported and _is_unsupported_price_band_error(exc):
+                    price_band_supported = False
                     body.pop("include_price_band", None)
                     response = self._request(
                         "POST", "/api/stocks/quotes/daily-window/query", body=body
