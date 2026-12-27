@@ -481,17 +481,25 @@ def _limit_up_down(
 ) -> FieldObservation:
     counts: dict[str, int] = {}
     missing: dict[str, int] = {}
+    missing_keys: dict[str, list[dict[str, str]]] = {}
     no_limit: dict[str, int] = {}
     for probe in observed:
         assert probe.dataset is not None
         book = AShareRuleBook(probe.dataset)
         up = down = unavailable = unlimited = 0
+        probe_missing: list[dict[str, str]] = []
         for bar in probe.dataset.bars:
             if bar.is_suspended:
                 continue
             band = getattr(bar, "price_band", None)
             if band is None:
                 unavailable += 1
+                probe_missing.append(
+                    {
+                        "trade_date": bar.trading_day.isoformat(),
+                        "instrument": bar.instrument,
+                    }
+                )
                 continue
             if band.status == "no_price_limit":
                 unlimited += 1
@@ -502,6 +510,9 @@ def _limit_up_down(
         counts[f"{probe.label}.limit_up"] = up
         counts[f"{probe.label}.limit_down"] = down
         missing[probe.label] = unavailable
+        missing_keys[probe.label] = sorted(
+            probe_missing, key=lambda item: (item["trade_date"], item["instrument"])
+        )
         no_limit[probe.label] = unlimited
     has_gaps = any(missing.values())
     return FieldObservation(
@@ -515,6 +526,7 @@ def _limit_up_down(
             ),
             "no_price_limit": no_limit,
             "missing_price_band": missing,
+            "missing_price_band_keys": missing_keys,
             "observed_limit_states": counts,
         },
         sources=(
