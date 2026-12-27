@@ -224,7 +224,11 @@ def validate_frozen_transport(
     if (
         set(source) != set(expected_source) | {"adapter_version", "data_revision"}
         or any(source.get(key) != item for key, item in expected_source.items())
-        or source.get("adapter_version") != MarketHubDataAdapter.adapter_version
+        or source.get("adapter_version")
+        not in {
+            MarketHubDataAdapter.version_for(request.frequency),
+            *(("1.0.0", "1.0.1", "1.0.2") if request.frequency == "1d" else ()),
+        }
         or not isinstance(source.get("data_revision"), str)
         or not source.get("data_revision")
         or dict(query) != expected_query

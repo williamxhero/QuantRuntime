@@ -321,7 +321,7 @@ class RuntimeExecutor:
             "formal": formal,
             "data_adapter": {
                 "adapter": self.data_adapter.name,
-                "adapter_version": self.data_adapter.adapter_version,
+                "adapter_version": snapshot.manifest["source"]["adapter_version"],
             },
         }
         if request.get("schema") in {

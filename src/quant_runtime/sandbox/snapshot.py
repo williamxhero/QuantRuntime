@@ -15,7 +15,7 @@ from quant_runtime.adapters.data.markethub.futures_model import (
     FuturesContractCatalogIdentity,
     ReplayablePartialFuturesBars,
 )
-from quant_runtime.adapters.data.markethub.model import CanonicalBar, CanonicalDataset
+from quant_runtime.adapters.data.markethub.model import CanonicalBar, CanonicalDataset, PriceBand
 from quant_runtime.artifacts import canonical_json, sha256_value
 
 SNAPSHOT_CAPSULE_SCHEMA = "quant-runtime.sandbox-snapshot-capsule.v1"
@@ -140,6 +140,21 @@ def _instrument(value: Any) -> CanonicalInstrument:
 def _bar(value: Any) -> CanonicalBar:
     if not isinstance(value, dict):
         raise ValueError("sandbox snapshot bar is invalid")
+    band = None
+    if value.get("price_band") is not None:
+        raw = value["price_band"]
+        band = PriceBand(
+            status=str(raw["status"]),
+            upper_limit=None
+            if raw.get("upper_limit") is None
+            else Decimal(str(raw["upper_limit"])),
+            lower_limit=None
+            if raw.get("lower_limit") is None
+            else Decimal(str(raw["lower_limit"])),
+            source=str(raw["source"]),
+            source_evidence_sha256=str(raw["source_evidence_sha256"]),
+            dataset_version=str(raw["dataset_version"]),
+        )
     return CanonicalBar(
         trading_day=date.fromisoformat(str(value["trading_day"])),
         instrument=str(value["instrument"]),
@@ -153,6 +168,8 @@ def _bar(value: Any) -> CanonicalBar:
         is_suspended=bool(value["is_suspended"]),
         is_st=bool(value["is_st"]),
         adj_factor=None if value.get("adj_factor") is None else Decimal(str(value["adj_factor"])),
+        daily_is_st=value.get("daily_is_st"),
+        price_band=band,
     )
 
 

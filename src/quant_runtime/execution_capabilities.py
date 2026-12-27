@@ -225,7 +225,7 @@ def run_execution_preflight(
         "runtime": _runtime_identity(),
         "source": {
             "adapter": adapter.name,
-            "adapter_version": adapter.adapter_version,
+            "adapter_version": adapter.version_for("1d"),
             "base_url": value["probe"]["base_url"],
             "endpoint_contract": value["probe"]["endpoint_contract"],
             "as_of": value["probe"]["as_of"],
@@ -522,7 +522,7 @@ def _limit_up_down(
             "source": "MarketHub stock_daily_1d rows frozen by dataset_version",
             "rule": "use each trading day's published price band; no inferred percentage fallback",
             "st_source": (
-                "daily row is_st only; catalog flag is not used to infer historical status"
+                "daily_is_st or daily row is_st; catalog ST never determines price limits"
             ),
             "no_price_limit": no_limit,
             "missing_price_band": missing,
@@ -769,6 +769,7 @@ def _corporate_actions(
     payload: dict[str, Any] = {
         "declared_adjustment": value["probe"]["adjustment"],
         "daily_request_carries_factor_opt_in": carries_opt_in,
+        "daily_request_carries_price_band_opt_in": '"include_price_band"' in request_body,
         "live_bar_evidence": _bar_evidence(observed),
     }
     sources: list[dict[str, Any]] = [
