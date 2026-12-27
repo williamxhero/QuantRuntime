@@ -1283,7 +1283,11 @@ class MarketHubClient:
             except MarketHubContractError as exc:
                 # Older deployed MarketHub versions reject the additive projection
                 # instead of ignoring it. Retry only that precise schema refusal.
-                if price_band_supported and _is_unsupported_price_band_error(exc):
+                if (
+                    cursor is None
+                    and price_band_supported
+                    and _is_unsupported_price_band_error(exc)
+                ):
                     price_band_supported = False
                     body.pop("include_price_band", None)
                     response = self._request(
@@ -1547,8 +1551,18 @@ def _adj_factor_refusal(exc: httpx.HTTPStatusError) -> tuple[str, ...] | None:
 
 
 def _is_unsupported_price_band_error(exc: MarketHubContractError) -> bool:
-    text = str(exc).casefold()
-    return "include_price_band" in text and "extra inputs are not permitted" in text
+    cause = exc.__cause__
+    if not isinstance(cause, httpx.HTTPStatusError) or cause.response.status_code != 422:
+        return False
+    try:
+        payload = cause.response.json()
+    except ValueError:
+        return False
+    return (
+        isinstance(payload, dict)
+        and payload.get("code") == "HTTP_422"
+        and payload.get("message") == "include_price_band: Extra inputs are not permitted"
+    )
 
 
 def _as_contract_error(method: str, path: str, exc: Exception) -> MarketHubContractError:
