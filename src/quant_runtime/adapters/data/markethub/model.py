@@ -198,10 +198,16 @@ def _price_band(
     row_version = row.get("price_band_dataset_version")
     if row_version is not None and str(row_version) != dataset_version:
         raise ValueError(f"price-band version mismatch for {code} on {trading_day}")
-    status = str(row["price_band_status"])
-    upper_raw, lower_raw = row["upper_limit"], row["lower_limit"]
-    source = str(row["source"]).strip()
-    evidence = str(row["source_evidence_sha256"])
+    status_value = row.get("price_band_status")
+    upper_raw, lower_raw = row.get("upper_limit"), row.get("lower_limit")
+    source_value, evidence_value = row.get("source"), row.get("source_evidence_sha256")
+    if status_value is None:
+        if any(value is not None for value in (upper_raw, lower_raw, source_value, evidence_value)):
+            raise ValueError(f"partial missing price-band evidence for {code} on {trading_day}")
+        return None
+    status = str(status_value)
+    source = str(source_value or "").strip()
+    evidence = str(evidence_value or "")
     if source != "a_stock_data.tdx_md1":
         raise ValueError(f"unsupported price-band source {source!r} for {code} on {trading_day}")
     if not re.fullmatch(r"[0-9a-f]{64}", evidence):
