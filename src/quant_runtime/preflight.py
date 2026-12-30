@@ -227,7 +227,9 @@ def validate_frozen_transport(
         or source.get("adapter_version")
         not in {
             MarketHubDataAdapter.adapter_version,
-            *(("1.0.0", "1.0.1", "1.0.2") if request.frequency == "1d" else ()),
+            "1.0.0",
+            "1.0.1",
+            "1.0.2",
         }
         or not isinstance(source.get("data_revision"), str)
         or not source.get("data_revision")

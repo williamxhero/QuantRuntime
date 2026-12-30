@@ -1284,7 +1284,6 @@ class MarketHubClient:
                     cursor is None
                     and not rows
                     and include_price_band
-                    and not include_adj_factor
                     and _legacy_price_band_refusal(exc)
                 ):
                     include_price_band = False

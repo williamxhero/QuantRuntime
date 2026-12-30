@@ -522,7 +522,8 @@ def _limit_up_down(
             "source": "MarketHub stock_daily_1d rows frozen by dataset_version",
             "rule": "use each trading day's published price band; no inferred percentage fallback",
             "st_source": (
-                "daily row is_st only; catalog flag is not used to infer historical status"
+                "daily_is_st or daily row is_st; catalog fallback may populate generic ST state "
+                "when daily fields are absent, but catalog ST never infers price limits"
             ),
             "no_price_limit": no_limit,
             "missing_price_band": missing,
