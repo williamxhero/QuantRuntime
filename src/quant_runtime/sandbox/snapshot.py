@@ -15,7 +15,7 @@ from quant_runtime.adapters.data.markethub.futures_model import (
     FuturesContractCatalogIdentity,
     ReplayablePartialFuturesBars,
 )
-from quant_runtime.adapters.data.markethub.model import CanonicalBar, CanonicalDataset
+from quant_runtime.adapters.data.markethub.model import CanonicalBar, CanonicalDataset, PriceBand
 from quant_runtime.artifacts import canonical_json, sha256_value
 
 SNAPSHOT_CAPSULE_SCHEMA = "quant-runtime.sandbox-snapshot-capsule.v1"
@@ -140,6 +140,30 @@ def _instrument(value: Any) -> CanonicalInstrument:
 def _bar(value: Any) -> CanonicalBar:
     if not isinstance(value, dict):
         raise ValueError("sandbox snapshot bar is invalid")
+    raw_daily_is_st = value.get("daily_is_st")
+    if raw_daily_is_st is not None and type(raw_daily_is_st) is not bool:
+        raise ValueError("sandbox snapshot daily ST flag is invalid")
+    raw_band = value.get("price_band")
+    if raw_band is not None and not isinstance(raw_band, dict):
+        raise ValueError("sandbox snapshot price band is invalid")
+    band = None
+    if raw_band is not None:
+        band = PriceBand(
+            status=str(raw_band["status"]),
+            upper_limit=(
+                None
+                if raw_band.get("upper_limit") is None
+                else Decimal(str(raw_band["upper_limit"]))
+            ),
+            lower_limit=(
+                None
+                if raw_band.get("lower_limit") is None
+                else Decimal(str(raw_band["lower_limit"]))
+            ),
+            source=str(raw_band["source"]),
+            source_evidence_sha256=str(raw_band["source_evidence_sha256"]),
+            dataset_version=str(raw_band["dataset_version"]),
+        )
     return CanonicalBar(
         trading_day=date.fromisoformat(str(value["trading_day"])),
         instrument=str(value["instrument"]),
@@ -153,6 +177,8 @@ def _bar(value: Any) -> CanonicalBar:
         is_suspended=bool(value["is_suspended"]),
         is_st=bool(value["is_st"]),
         adj_factor=None if value.get("adj_factor") is None else Decimal(str(value["adj_factor"])),
+        price_band=band,
+        daily_is_st=raw_daily_is_st,
     )
 
 

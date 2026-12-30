@@ -28,7 +28,16 @@ from .cache import CacheUse, MarketHubCache
 from .contract import SnapshotRequest, validate_snapshot_manifest
 from .storage import AdapterStorage
 
-ADAPTER_VERSION = "1.0.2"
+ADAPTER_VERSION = "1.0.3"
+
+
+def _snapshot_version_includes_price_band(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    pieces = value.split(".")
+    if len(pieces) != 3 or any(not piece.isdigit() for piece in pieces):
+        return False
+    return tuple(int(piece) for piece in pieces) >= (1, 0, 3)
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,7 +270,13 @@ class MarketHubDataAdapter:
                         "partial reference snapshot lineage drifted before read"
                     )
                 return ResolvedSnapshot(manifest, manifest_path, dataset)
-            verification = self.read(request, expected_revision=expected_revision)
+            verification = self.read(
+                request,
+                expected_revision=expected_revision,
+                include_price_band=_snapshot_version_includes_price_band(
+                    manifest.get("source", {}).get("adapter_version")
+                ),
+            )
             if declared is not None and not _verification_matches(
                 declared, verification.manifest_value
             ):
@@ -354,6 +369,7 @@ class MarketHubDataAdapter:
         request: SnapshotRequest,
         *,
         expected_revision: str | None = None,
+        include_price_band: bool = True,
     ) -> SnapshotVerification:
         client = self._client_factory(request)
         if request.frequency == "1m":
@@ -382,6 +398,7 @@ class MarketHubDataAdapter:
                 request.start,
                 request.end,
                 adjustment=request.adjustment,
+                include_price_band=include_price_band,
             )
             if tuple(item.instrument for item in dataset.instruments) != request.instruments:
                 raise MarketHubContractError("reference catalog differs from requested instruments")

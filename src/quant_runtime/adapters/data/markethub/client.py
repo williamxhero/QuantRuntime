@@ -1277,7 +1277,19 @@ class MarketHubClient:
                 body["include_price_band"] = True
             if cursor is not None:
                 body["cursor"] = cursor
-            response = self._request("POST", "/api/stocks/quotes/daily-window/query", body=body)
+            try:
+                response = self._request("POST", "/api/stocks/quotes/daily-window/query", body=body)
+            except MarketHubContractError as exc:
+                if (
+                    cursor is None
+                    and not rows
+                    and include_price_band
+                    and not include_adj_factor
+                    and _legacy_price_band_refusal(exc)
+                ):
+                    include_price_band = False
+                    continue
+                raise
             if not isinstance(response, dict):
                 raise MarketHubContractError("daily-window response must be an object")
             page = response.get("items")
@@ -1531,6 +1543,21 @@ def _adj_factor_refusal(exc: httpx.HTTPStatusError) -> tuple[str, ...] | None:
     if not isinstance(codes, list):
         return ()
     return tuple(str(code) for code in codes)
+
+
+def _legacy_price_band_refusal(exc: MarketHubContractError) -> bool:
+    cause = exc.__cause__
+    if not isinstance(cause, httpx.HTTPStatusError) or cause.response.status_code != 422:
+        return False
+    try:
+        payload = cause.response.json()
+    except Exception:  # noqa: BLE001 - an unreadable body is not a legacy refusal
+        return False
+    return (
+        isinstance(payload, dict)
+        and payload.get("code") == "HTTP_422"
+        and payload.get("message") == "include_price_band: Extra inputs are not permitted"
+    )
 
 
 def _as_contract_error(method: str, path: str, exc: Exception) -> MarketHubContractError:

@@ -107,6 +107,17 @@ class CanonicalBar:
         trade_day = date.fromisoformat(str(row["trade_time"]))
         price_band = _price_band(row, dataset_version, code, trade_day)
         daily_is_st_value = row.get("daily_is_st")
+        if daily_is_st_value is not None and type(daily_is_st_value) is not bool:
+            raise ValueError(f"daily_is_st must be a boolean for {code} on {trade_day}")
+        row_is_st = row.get("is_st")
+        if row_is_st is not None and type(row_is_st) is not bool:
+            raise ValueError(f"is_st must be a boolean for {code} on {trade_day}")
+        if (
+            daily_is_st_value is not None
+            and row_is_st is not None
+            and daily_is_st_value != row_is_st
+        ):
+            raise ValueError(f"conflicting daily ST fields for {code} on {trade_day}")
         result = cls(
             trading_day=trade_day,
             instrument=instrument.instrument,
@@ -118,10 +129,16 @@ class CanonicalBar:
             amount=_decimal(row.get("amount"), fallback=Decimal(0) if suspended else None),
             pre_close=pre_close,
             is_suspended=suspended,
-            is_st=bool(row["is_st"]) if row.get("is_st") is not None else instrument.is_st,
+            is_st=(
+                daily_is_st_value
+                if daily_is_st_value is not None
+                else row_is_st
+                if row_is_st is not None
+                else instrument.is_st
+            ),
             adj_factor=adj_factor,
             price_band=price_band,
-            daily_is_st=bool(daily_is_st_value) if daily_is_st_value is not None else None,
+            daily_is_st=daily_is_st_value,
         )
         result.validate()
         return result
@@ -173,7 +190,7 @@ class CanonicalBar:
         }
         if self.adj_factor is not None:
             result["adj_factor"] = normalize_decimal(self.adj_factor)
-        if self.daily_is_st is not None:
+        if self.daily_is_st is not None or self.price_band is not None:
             result["daily_is_st"] = self.daily_is_st
         if self.price_band is not None:
             result["price_band"] = self.price_band.hash_record()
