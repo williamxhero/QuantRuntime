@@ -28,8 +28,16 @@ from .cache import CacheUse, MarketHubCache
 from .contract import SnapshotRequest, validate_snapshot_manifest
 from .storage import AdapterStorage
 
-ADAPTER_VERSION = "1.0.2"
-DAILY_BAND_ADAPTER_VERSION = "1.0.3"
+ADAPTER_VERSION = "1.0.3"
+
+
+def _snapshot_version_includes_price_band(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    pieces = value.split(".")
+    if len(pieces) != 3 or any(not piece.isdigit() for piece in pieces):
+        return False
+    return tuple(int(piece) for piece in pieces) >= (1, 0, 3)
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,10 +102,6 @@ ArtifactMaterializer = Callable[[str, Path], Path]
 class MarketHubDataAdapter:
     name = "markethub"
     adapter_version = ADAPTER_VERSION
-
-    @classmethod
-    def version_for(cls, frequency: str) -> str:
-        return DAILY_BAND_ADAPTER_VERSION if frequency == "1d" else cls.adapter_version
 
     def __init__(
         self,
@@ -266,12 +270,12 @@ class MarketHubDataAdapter:
                         "partial reference snapshot lineage drifted before read"
                     )
                 return ResolvedSnapshot(manifest, manifest_path, dataset)
-            # Reopen old references with their original projection and content hash.
             verification = self.read(
                 request,
                 expected_revision=expected_revision,
-                include_price_band=manifest["source"]["adapter_version"]
-                not in {"1.0.0", "1.0.1", "1.0.2"},
+                include_price_band=_snapshot_version_includes_price_band(
+                    manifest.get("source", {}).get("adapter_version")
+                ),
             )
             if declared is not None and not _verification_matches(
                 declared, verification.manifest_value
@@ -483,7 +487,7 @@ class MarketHubDataAdapter:
         # sixth key that would fail Workspace schema validation.
         return {
             "adapter": self.name,
-            "adapter_version": self.version_for(request.frequency),
+            "adapter_version": self.adapter_version,
             "endpoint_contract": request.endpoint_contract,
             "base_url": request.base_url,
             "data_revision": revision,

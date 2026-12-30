@@ -225,7 +225,7 @@ def run_execution_preflight(
         "runtime": _runtime_identity(),
         "source": {
             "adapter": adapter.name,
-            "adapter_version": adapter.version_for("1d"),
+            "adapter_version": adapter.adapter_version,
             "base_url": value["probe"]["base_url"],
             "endpoint_contract": value["probe"]["endpoint_contract"],
             "as_of": value["probe"]["as_of"],
@@ -487,14 +487,14 @@ def _limit_up_down(
         assert probe.dataset is not None
         book = AShareRuleBook(probe.dataset)
         up = down = unavailable = unlimited = 0
-        probe_missing: list[dict[str, str]] = []
+        keys: list[dict[str, str]] = []
         for bar in probe.dataset.bars:
             if bar.is_suspended:
                 continue
             band = getattr(bar, "price_band", None)
             if band is None:
                 unavailable += 1
-                probe_missing.append(
+                keys.append(
                     {
                         "trade_date": bar.trading_day.isoformat(),
                         "instrument": bar.instrument,
@@ -511,7 +511,7 @@ def _limit_up_down(
         counts[f"{probe.label}.limit_down"] = down
         missing[probe.label] = unavailable
         missing_keys[probe.label] = sorted(
-            probe_missing, key=lambda item: (item["trade_date"], item["instrument"])
+            keys, key=lambda item: (item["trade_date"], item["instrument"])
         )
         no_limit[probe.label] = unlimited
     has_gaps = any(missing.values())
@@ -522,7 +522,8 @@ def _limit_up_down(
             "source": "MarketHub stock_daily_1d rows frozen by dataset_version",
             "rule": "use each trading day's published price band; no inferred percentage fallback",
             "st_source": (
-                "daily_is_st or daily row is_st; catalog ST never determines price limits"
+                "daily_is_st or daily row is_st; catalog fallback may populate generic ST state "
+                "when daily fields are absent, but catalog ST never infers price limits"
             ),
             "no_price_limit": no_limit,
             "missing_price_band": missing,
@@ -777,7 +778,8 @@ def _corporate_actions(
             "quant_runtime.adapters.data.markethub.client.MarketHubClient.fetch_daily",
             "the daily-window request body carries `include_adj_factor` for a back-adjusted "
             "read and omits it otherwise, so raw OHLC is unchanged and the factor arrives "
-            "as an extra per-row field",
+            "as an extra per-row field; it also carries `include_price_band` by default so "
+            "formal execution receives the published daily limit band",
         ),
         _runtime_source(
             "quant_runtime.adapters.data.markethub.contract.SnapshotRequest",

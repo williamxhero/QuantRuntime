@@ -107,13 +107,17 @@ class CanonicalBar:
         trade_day = date.fromisoformat(str(row["trade_time"]))
         price_band = _price_band(row, dataset_version, code, trade_day)
         daily_is_st_value = row.get("daily_is_st")
+        if daily_is_st_value is not None and type(daily_is_st_value) is not bool:
+            raise ValueError(f"daily_is_st must be a boolean for {code} on {trade_day}")
         row_is_st = row.get("is_st")
-        if daily_is_st_value is not None:
-            if not isinstance(daily_is_st_value, bool):
-                raise ValueError(f"invalid daily_is_st for {code} on {trade_day}")
-            if row_is_st is not None and row_is_st is not daily_is_st_value:
-                raise ValueError(f"conflicting daily ST fields for {code} on {trade_day}")
-            row_is_st = daily_is_st_value
+        if row_is_st is not None and type(row_is_st) is not bool:
+            raise ValueError(f"is_st must be a boolean for {code} on {trade_day}")
+        if (
+            daily_is_st_value is not None
+            and row_is_st is not None
+            and daily_is_st_value != row_is_st
+        ):
+            raise ValueError(f"conflicting daily ST fields for {code} on {trade_day}")
         result = cls(
             trading_day=trade_day,
             instrument=instrument.instrument,
@@ -125,7 +129,13 @@ class CanonicalBar:
             amount=_decimal(row.get("amount"), fallback=Decimal(0) if suspended else None),
             pre_close=pre_close,
             is_suspended=suspended,
-            is_st=bool(row_is_st) if row_is_st is not None else instrument.is_st,
+            is_st=(
+                daily_is_st_value
+                if daily_is_st_value is not None
+                else row_is_st
+                if row_is_st is not None
+                else instrument.is_st
+            ),
             adj_factor=adj_factor,
             price_band=price_band,
             daily_is_st=daily_is_st_value,
@@ -138,8 +148,6 @@ class CanonicalBar:
         return self.trading_day, self.instrument
 
     def validate(self) -> None:
-        if self.daily_is_st is not None and self.daily_is_st is not self.is_st:
-            raise ValueError(f"conflicting daily ST fields: {self.identity}")
         values = (
             self.open,
             self.high,
@@ -182,7 +190,6 @@ class CanonicalBar:
         }
         if self.adj_factor is not None:
             result["adj_factor"] = normalize_decimal(self.adj_factor)
-        # Existing band hashes include the key even when daily ST is unknown.
         if self.daily_is_st is not None or self.price_band is not None:
             result["daily_is_st"] = self.daily_is_st
         if self.price_band is not None:

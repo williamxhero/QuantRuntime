@@ -1259,7 +1259,6 @@ class MarketHubClient:
         rows: list[dict[str, Any]] = []
         previous_key: tuple[str, str] | None = None
         total_rows: int | None = None
-        price_band_supported = include_price_band
         while True:
             body: dict[str, Any] = {
                 "codes": list(codes),
@@ -1274,27 +1273,22 @@ class MarketHubClient:
             }
             if include_adj_factor:
                 body["include_adj_factor"] = True
-            if price_band_supported:
+            if include_price_band:
                 body["include_price_band"] = True
             if cursor is not None:
                 body["cursor"] = cursor
             try:
                 response = self._request("POST", "/api/stocks/quotes/daily-window/query", body=body)
             except MarketHubContractError as exc:
-                # Older deployed MarketHub versions reject the additive projection
-                # instead of ignoring it. Retry only that precise schema refusal.
                 if (
                     cursor is None
-                    and price_band_supported
-                    and _is_unsupported_price_band_error(exc)
+                    and not rows
+                    and include_price_band
+                    and _legacy_price_band_refusal(exc)
                 ):
-                    price_band_supported = False
-                    body.pop("include_price_band", None)
-                    response = self._request(
-                        "POST", "/api/stocks/quotes/daily-window/query", body=body
-                    )
-                else:
-                    raise
+                    include_price_band = False
+                    continue
+                raise
             if not isinstance(response, dict):
                 raise MarketHubContractError("daily-window response must be an object")
             page = response.get("items")
@@ -1550,13 +1544,13 @@ def _adj_factor_refusal(exc: httpx.HTTPStatusError) -> tuple[str, ...] | None:
     return tuple(str(code) for code in codes)
 
 
-def _is_unsupported_price_band_error(exc: MarketHubContractError) -> bool:
+def _legacy_price_band_refusal(exc: MarketHubContractError) -> bool:
     cause = exc.__cause__
     if not isinstance(cause, httpx.HTTPStatusError) or cause.response.status_code != 422:
         return False
     try:
         payload = cause.response.json()
-    except ValueError:
+    except Exception:  # noqa: BLE001 - an unreadable body is not a legacy refusal
         return False
     return (
         isinstance(payload, dict)
